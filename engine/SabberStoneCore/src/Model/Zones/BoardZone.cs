@@ -63,8 +63,9 @@ namespace SabberStoneCore.Model.Zones
         public IReadOnlyList<IPlayable> Slots => _slots != null ? _slots.AsReadOnly() : (IReadOnlyList<IPlayable>)this.ToArray();
         public IPlayable GetSlot(int physicalIndex) => _slots != null ? _slots[physicalIndex] : this[physicalIndex];
         public BoardObject[] GetLocations() => _slots == null ? Array.Empty<BoardObject>() : _slots.OfType<BoardObject>().ToArray();
-        public override bool IsFull => SlotCount == Game.MAX_MINIONS_ON_BOARD;
-        public override int FreeSpace => Game.MAX_MINIONS_ON_BOARD - SlotCount;
+        internal bool ReserveBossSlot { get; set; }
+        public override bool IsFull => FreeSpace <= 0;
+        public override int FreeSpace => Math.Max(0, Game.MAX_MINIONS_ON_BOARD - SlotCount - (ReserveBossSlot ? 1 : 0));
 
         public override string Hash(params GameTag[] ignore)
         {
@@ -202,7 +203,6 @@ namespace SabberStoneCore.Model.Zones
 		internal void Add(Minion entity, int zonePosition, bool applyEntrySetters, bool preserveAge = false)
 		{
             if (!preserveAge) entity[GameTag.NUM_TURNS_IN_PLAY] = 0;
-            Actions.EitherSideRules.SyncController(entity);
 			Actions.HeraldRules.ConfigureSummon(entity, Actions.HeraldRules.Tier(entity.Controller));
             // Summon setters supersede intrinsic scaling before any insertion callbacks.
             if (applyEntrySetters) Actions.StatGainRules.BeforeEntry(entity);
@@ -220,12 +220,8 @@ namespace SabberStoneCore.Model.Zones
 				Game.Facts.BoardEntered(entity);
                 for (int i = Auras.Count - 1; i >= 0; i--) Auras[i].EntityAdded(entity);
             }
+            Actions.EitherSideRules.SyncController(entity);
             entity.BoardEntryTurn = Game.Turn;
-            if (!Actions.DormantRules.HasState(entity))
-            {
-                entity.StartDormant();
-                entity.EnsureDormantCondition();
-            }
 
 			if (entity.Controller == Game.CurrentPlayer && !(entity.IsDormant && Actions.DormantRules.HasState(entity)))
 			{
@@ -349,7 +345,7 @@ namespace SabberStoneCore.Model.Zones
 			}
 			Auras.ForEach(a => a.EntityAdded(newEntity));
 			AdjacentAuras.ForEach(a => a.BoardChanged = true);
-			if (!newEntity.HasCharge)
+			if (!newEntity.HasCharge && !(newEntity.IsDormant && Actions.DormantRules.HasState(newEntity)))
 			{
 				if (newEntity.IsRush)
 				{

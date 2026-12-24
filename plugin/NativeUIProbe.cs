@@ -124,6 +124,7 @@ internal static partial class NativeUIProbe
 
     private static bool AchievementToastHostReady(bool matchToast = false)
     {
+        if (!Application.isFocused || Time.timeScale <= 0f) return false;
         bool gameplay = matchToast && GameplayRewardContextReady;
         if ((!RewardContextReady && !gameplay) || Profile == null || Profile.Pending != null || Profile.PackRevealPending
             || replayArmed || replayRunning || armedPack != null || revealDirector != null
@@ -168,6 +169,14 @@ internal static partial class NativeUIProbe
         NativePackFlip.Initialize(logger);
         NativeAchievements.Initialize(harmony, logger);
         Hook(harmony, typeof(Options), "GetBoolImpl", nameof(OnboardingOption), new[] { typeof(Option), typeof(bool).MakeByRefType() });
+        // #272: the client marks its own remove-card tip seen through SetBool; keep that flag in the save.
+        Hook(harmony, typeof(Options), "SetBool", nameof(MarkRemoveCardTipSeen), new[] { typeof(Option), typeof(bool) });
+        // #184: fold Wild Classic tiles into their Core counterparts within the filtered results.
+        harmony.Patch(Required(typeof(CollectionManager), "FilterOutCardWithCoreOrWondersCounterparts", new[] { typeof(List<CollectibleCard>) }),
+            postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(MergeClassicReprints)));
+        harmony.Patch(Required(typeof(CollectionCardVisual), nameof(CollectionCardVisual.ShowLock),
+            new[] { typeof(CollectionCardVisual.LockType), typeof(string), typeof(bool), typeof(CollectionDeck) }),
+            postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(ProjectCoreLockReason)));
         Hook(harmony, typeof(TutorialDeathKnightDeckBuilding), "HasSeenTutorial", nameof(DeathKnightTipSeen), new[] { typeof(GameSaveKeySubkeyId) });
         Hook(harmony, typeof(TutorialDeathKnightDeckBuilding), "SetTutorialSeen", nameof(MarkDeathKnightTipSeen), new[] { typeof(GameSaveKeySubkeyId) });
         Hook(harmony, typeof(BnetBarMenuButton), "UpdateHighlight", nameof(HiddenMenuHighlight), Type.EmptyTypes);
@@ -196,6 +205,7 @@ internal static partial class NativeUIProbe
         Hook(harmony, typeof(CollectionManager), "AddTrialCardCounts", nameof(SkipActive));
         Hook(harmony, typeof(CollectionManager), "AreAllDeckContentsReady", nameof(DecksReady));
         Hook(harmony, typeof(CollectionDeck), "CountCardsByStatus", nameof(LoanerOwnership), new[] { typeof(FormatType?), typeof(bool) });
+        Hook(harmony, typeof(CollectionDeck), "IsValidSlot", nameof(LoanerOwnership), new[] { typeof(CollectionDeckSlot), typeof(bool), typeof(bool), typeof(bool), typeof(FormatType?) });
         Hook(harmony, typeof(CollectionDeck), "get_IsValidForRuleset", nameof(LoanerRuleset));
         Hook(harmony, typeof(NetCache), "NetCacheMakeBatchRequest", nameof(Batch));
         Hook(harmony, typeof(NetCache), "RequestNetCacheObject", nameof(RequestCache));
@@ -206,6 +216,8 @@ internal static partial class NativeUIProbe
         Hook(harmony, typeof(GameUtils), "IsFakePackOpeningEnabled", nameof(FakePack));
         Hook(harmony, typeof(GameUtils), "GetFakePackCount", nameof(FakeCount));
         Hook(harmony, typeof(UnopenedPack), "CanOpenPack", nameof(OpenLocalPack), new[] { typeof(string).MakeByRefType() });
+        Hook(harmony, typeof(BoosterDbfRecord), "get_Name", nameof(LegacyPackName), Type.EmptyTypes);
+        Hook(harmony, typeof(BoosterDbfRecord), "get_ShortName", nameof(LegacyPackName), Type.EmptyTypes);
         try
         {
             harmony.Patch(Required(typeof(PackOpening), "OpenBooster", new[] { typeof(UnopenedPack), typeof(int) }),
@@ -246,10 +258,12 @@ internal static partial class NativeUIProbe
         Hook(harmony, typeof(Hub), "Start", nameof(LocalHubStart));
         harmony.Patch(Required(typeof(CollectionManagerDisplay), "Exit"),
             transpiler: new HarmonyMethod(typeof(NativeUIProbe), nameof(CollectionExitOnlineCheck)));
+        Hook(harmony, typeof(DeckPickerTrayDisplay), "NavigateToCollectionManager", nameof(AllowPickerCollection), Type.EmptyTypes);
         Hook(harmony, typeof(GameSaveDataManager), "Request", nameof(Preferences), new[] { typeof(List<GameSaveKeyId>), typeof(GameSaveDataManager.OnRequestDataResponseDelegate) });
         Hook(harmony, typeof(GameSaveDataManager), "SaveSubkeys", nameof(SavePreferences));
         NativeModesMenu.Install(harmony, log);
         NativeRunModes.Install(harmony, log);
+        NativeCoopMode.Install(harmony, log);
         Hook(harmony, typeof(CollectionManager), "SendCreateDeck", nameof(CreateLocalDraft));
         InitializeCosmeticTrayBinding(harmony);
         Hook(harmony, typeof(CollectionManager), "OnDeckDeletedWhileOffline", nameof(DeleteLocalDraft));
@@ -258,6 +272,8 @@ internal static partial class NativeUIProbe
         Hook(harmony, typeof(CollectionDeckBoxVisual), "OnDeleteButtonConfirmationResponse", nameof(ConfirmListDeckDelete));
         Hook(harmony, typeof(DeckOptionsMenu), "OnDeleteButtonConfirmationResponse", nameof(ConfirmEditingDeckDelete));
         Hook(harmony, typeof(CollectionDeckTray), "OnBackOutOfDeckContentsImpl", nameof(PrepareDiscardDeck));
+        harmony.Patch(Required(typeof(CollectionDeckTray), "OnBackOutOfDeckContentsImpl", new[] { typeof(bool) }),
+            finalizer: new HarmonyMethod(typeof(NativeUIProbe), nameof(KeepDraftEditorAfterFailedSave)));
         Hook(harmony, typeof(CollectionDeck), "SendChanges", nameof(SaveLocalDraft));
         harmony.Patch(Required(typeof(DeckTrayReorderableContent), "StopDragToReorder"),
             prefix: new HarmonyMethod(typeof(NativeUIProbe), nameof(ReorderLocalDrafts)),
@@ -283,6 +299,8 @@ internal static partial class NativeUIProbe
         Hook(harmony, typeof(CollectionDeckBoxVisual), "ShowDeleteButton", nameof(HideLoanerDeleteButton), new[] { typeof(bool) });
         harmony.Patch(Required(typeof(DeckTrayDeckListContent), "OnDeckBoxVisualOver", new[] { typeof(CollectionDeckBoxVisual) }),
             postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(ShowStarterDeleteButton)));
+        harmony.Patch(Required(typeof(DeckTrayDeckListContent), "OnDeckBoxVisualOut", new[] { typeof(CollectionDeckBoxVisual) }),
+            postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(HideStarterDeleteButton)));
         Hook(harmony, typeof(DialogManager), "ShowPopup", nameof(StarterDeleteConfirmText), new[] { typeof(AlertPopup.PopupInfo) });
         Hook(harmony, typeof(DeckOptionsMenu), "ShowConvertButton", nameof(HidePersonalDeckConvert), Type.EmptyTypes);
         Hook(harmony, typeof(CollectionManager), "ShouldShowWildToStandardTutorial", nameof(HidePersonalDeckTutorial), new[] { typeof(bool) });
@@ -304,6 +322,8 @@ internal static partial class NativeUIProbe
         NativePetMoment.Initialize(harmony, logger);
         NativeWelcomeUI.Initialize(logger);
         NativeFormatLock.Initialize(harmony, logger);
+        if (ClientChecks.LoanerBindingsAvailable)
+            NativeLoanerPicker.Initialize(logger);
         InitializeRecipePicker(harmony);
     }
 
@@ -321,15 +341,17 @@ internal static partial class NativeUIProbe
         BindSave(null);
     }
 
-    // The crafting ledger and the Arena service act on the bound save: both are set and cleared together, here only.
+    // Bind both to the same save before a pending results screen can resume in the Hub.
     private static void BindSave(LocalProfile selectedProfile)
     {
+        NativeArenaMenu.Close();
 #if STANDARD_PROOF
         CraftingLedgerRegistry.Current = null;
         ArenaServiceRegistry.Current = null;
 #else
         CraftingLedgerRegistry.Current = selectedProfile == null ? null : new LocalCraftingLedger(selectedProfile);
-        ArenaServiceRegistry.Current = selectedProfile == null ? null : new ArenaService(selectedProfile, () => NpcWorldRuntime.Arena != null);
+        ArenaServiceRegistry.Current = selectedProfile == null ? null
+            : NativeArenaMenu.ServiceFor(selectedProfile, selectedProfile.ArenaModeOnStartup);
 #endif
     }
 
@@ -396,6 +418,7 @@ internal static partial class NativeUIProbe
             NativeArena.Update();
             NativeArena.WatchSceneLoad();
             if (AtHome()) NativeHomeUI.UpdateJournal(Box.Get(), message => log.LogInfo(message), NativeHiddenEntries.Active);
+            else if (SceneMgr.Get().GetMode() != SceneMgr.Mode.DRAFT) NativeArenaMenu.Close();
             if (sceneWaiting && SplashScreen.Get() == null && !SceneMgr.Get().IsTransitioning() && SceneMgr.Get().GetMode() == target)
             {
                 sceneWaiting = false; State("SceneLoaded:" + target);
@@ -410,6 +433,7 @@ internal static partial class NativeUIProbe
             NativeWelcomeUI.Update(Profile, WelcomeContextReady, WelcomeScrollHubReady);
             NativeCollectionStatus.Update();
             NativeFormatLock.Update();
+            if (ClientChecks.LoanerBindingsAvailable) NativeLoanerPicker.LeavePlayIfNeeded();
             NativeHelpUI.Update(AtHome());
             RoutePendingRewardHome();
             RouteFinishedMatchToPicker();
@@ -440,7 +464,7 @@ internal static partial class NativeUIProbe
                     State(receipt == null ? "PackArmed:ready for transaction" : "PackArmed:pending receipt ready");
                 }
             }
-            if (replayRunning && Time.realtimeSinceStartup - replayBegan > 30)
+            if (replayRunning && !doneAcknowledged && Time.realtimeSinceStartup - replayBegan > 30)
             {
                 var director = Field(armedPack, "m_director") as PackOpeningDirector;
                 // Mass highlights show five cards at a time; prove the batch was fed as well as the director surviving.
@@ -467,8 +491,9 @@ internal static partial class NativeUIProbe
     private static void RouteFinishedMatchToPicker()
     {
         if (!SceneMgr.IsInitialized()) return;
-        // A run fight's game scene belongs to its run mode, which leaves it for the adventure screen itself.
-        bool stable = active && ready && !sceneWaiting && !SceneMgr.Get().IsTransitioning() && !NativeRewardUI.Active && !NativeRunModes.OwnsMatch;
+        // A run fight's or co-op match's game scene belongs to its mode, which leaves it for its own screen.
+        bool stable = active && ready && !sceneWaiting && !SceneMgr.Get().IsTransitioning() && !NativeRewardUI.Active
+            && !NativeRunModes.OwnsMatch && !NativeCoopMode.OwnsMatch(ClientBridge.CurrentMatch);
         if (LocalRewardPresentation.ShouldRouteFinishedToPicker(stable, Profile?.PendingRewardPresentation != null,
             Profile?.Pending != null, LocalLadder.Screen, SceneMgr.Get().GetMode() == SceneMgr.Mode.GAMEPLAY))
             Navigate(SceneMgr.Mode.TOURNAMENT);
@@ -484,6 +509,9 @@ internal static partial class NativeUIProbe
     private static void Bootstrap()
     {
         State("Projecting"); baselineHash = Hash();
+        try { LocalDecks.ConfigureClassicLoaners(NativeLoanerPicker.Ready); }
+        catch (Exception error) { log.LogWarning("LOANER_PICKER using Basic Classic decks: " + error.Message); }
+        EnsureSyntheticHeroSkins();
         // Native Options reads these dimensions; Unity restores the display separately.
         // Test lanes skip it: the options file is shared with the owner's full-screen lane 0 and a windowed lane must not leave its size there.
         if (Array.IndexOf(Environment.GetCommandLineArgs(), "-hs-native-ui-lane") < 0)
@@ -496,7 +524,7 @@ internal static partial class NativeUIProbe
         decks.Clear();
         foreach (LocalCustomDeck custom in Profile.CustomDecks)
         {
-            var localCustom = LocalProfile.LedgerDeck(custom.Name, custom.Hero, custom.Cards, custom.Sideboards, false);
+            var localCustom = LocalProfile.LedgerDeck(custom.Name, custom.Hero, custom.Cards, custom.Sideboards, false, custom.Format);
             decks.Add(custom.Id, localCustom);
         }
         if (Profile.PackRevealPending) RememberPendingReceipt();
@@ -513,7 +541,10 @@ internal static partial class NativeUIProbe
             && NativeUIProjection.LoadTestLoanerGroup(NativeUIProjection.TestLoanerGroupPath, message => { }) != "11")
             log.LogWarning("TEST_LOANER_GROUP ignored: test decks need a Sandbox save.");
 #endif
-        foreach (string key in NativeUIProjection.VisibleLoanerKeys(NativeUIProjection.ProjectedLoanerKeys(decks.Count, testLoanerGroup), Profile.HiddenLoaners))
+        foreach (string key in NativeUIProjection.VisibleLoanerKeys(
+            NativeUIProjection.ProjectedLoanerKeys(decks.Count, testLoanerGroup)
+                .Concat(LocalDecks.ClassicStarters.Select(deck => deck.Id)),
+            Profile.HiddenLoaners).Where(key => !Profile.RetiredStarter(key)))
             decks.Add(NativeUIProjection.DeckId(key), LocalDecks.Get(key));
 #if !SOLOSTONE_RELEASE
         AuditCards();
@@ -525,13 +556,16 @@ internal static partial class NativeUIProbe
             DuelsCardDenylist = new List<int>(), TavernBrawlCardDenylist = new List<int>(), ArenaCardDenylist = new List<int>(),
             VFXDenylist = new List<string>(), PetSkinsDenylist = new List<int>(), PetEventDenylist = new List<int>(),
             PetSkinsHSEnabled = true,
+            ArenaRemovePremiumEnabled = true, WinsNeededToUnlockUndergroundArena = 0,
             // Retail's packet default is on: Arena's header (choose your hero / card) and phase messages. The popups are marked seen (NativeArena).
             EnableArenaPhaseMessages = true, EnableArenaPhaseMessageFTUXTracking = true,
+            // Phone UI requires this to expand and play from the corner mini-hand. Desktop and Tablet keep it off.
+            EnablePlayingFromMiniHand = TouchUiMode.UsesPhoneScreen(NativeTouchUiOption.Running),
             // Retail inferred 2 (medium confidence, docs/design/pet-xp.md). NativeMatch answers packets 68/67 and enforces the cap.
             MaxPetTreatsAllowedPerGame = NativeMatch.MaxPetTreatsPerGame
         };
-        // Standard ranked and Standard Casual are playable (GameUtils.IsFormatPlayable); Wild stays visible but disabled.
-        features.Games.Forge = true; features.Games.Tournament = true; features.Games.Casual = true; features.Games.RankedStandard = true; features.Games.RankedWild = false;
+        // The client packet has switches for Standard, Wild and Casual. NativeClassicFormatUi supplies Classic availability.
+        features.Games.Forge = true; features.Games.Tournament = true; features.Games.Casual = true; features.Games.RankedStandard = true; features.Games.RankedWild = LocalDecks.WildEnabled;
         features.Collection.Manager = true; features.Collection.Crafting = CraftingLedgerRegistry.Current != null;
         // Upgrades consume Normal copies through the same atomic crafting ledger.
         features.EnableUpgradeToGolden = CraftingLedgerRegistry.Current != null;
@@ -569,13 +603,20 @@ internal static partial class NativeUIProbe
             contents.Add(content);
         }
         Publish(headers);
+        // Suppress the first-visit page reset so returning to Play preserves selection for Rematch.
+        if (ClientChecks.LoanerBindingsAvailable)
+        {
+            EnsurePreference(GameSaveKeyId.RETURNING_PLAYER_EXPERIENCE);
+            SaveLocal(new GameSaveDataManager.SubkeySaveRequest(GameSaveKeyId.RETURNING_PLAYER_EXPERIENCE,
+                GameSaveKeySubkeyId.HAS_SEEN_LOANER_DECKS_ON_FIRST_LOGIN_TRIAL_START, 1L));
+        }
         EnsurePreference(GameSaveKeyId.COLLECTION_MANAGER); EnsurePreference(GameSaveKeyId.PLAYER_FLAGS);
         NativeArena.TryBootstrap();
         SaveLocal(new GameSaveDataManager.SubkeySaveRequest(GameSaveKeyId.PLAYER_FLAGS, GameSaveKeySubkeyId.PLAYER_FLAGS_HAS_UNLOCKED_ARENA, 1L));
         SaveLocal(new GameSaveDataManager.SubkeySaveRequest(GameSaveKeyId.PLAYER_FLAGS, GameSaveKeySubkeyId.PLAYER_FLAGS_UNLOCKED_WILD, 1L));
         SaveLocal(new GameSaveDataManager.SubkeySaveRequest(GameSaveKeyId.PLAYER_FLAGS, GameSaveKeySubkeyId.PLAYER_FLAGS_HAS_SEEN_MASS_PACK_OPENING_TOOLTIP, Profile.SeenMassPackTooltip ? 1L : 0L));
         SaveLocal(new GameSaveDataManager.SubkeySaveRequest(GameSaveKeyId.PLAYER_FLAGS, GameSaveKeySubkeyId.PLAYER_FLAGS_HAS_COMPLETED_APPRENTICE, 1L));
-        Options.SetFormatType(LocalDeckFormat);
+        NativeFormatLock.Restore(Profile);
         NativeUIProjection.CasualPlayMode = Profile.PrefersCasual;
         Options.SetInRankedPlayMode(!NativeUIProjection.CasualPlayMode);
         if (CollectionManager.Get() != null) throw new InvalidOperationException("CollectionManager was initialized before probe");
@@ -632,13 +673,36 @@ internal static partial class NativeUIProbe
 #if !STANDARD_PROOF
     private static bool CorePlayable(string __0, ref bool __result)
     {
-        if (!NativeUIProjection.ForcesCorePlayability(active, __0)
+        if (!(active && LocalDecks.IsLegalClassicCard(__0)) && !NativeUIProjection.ForcesCorePlayability(active, __0)
             && !NativeUIProjection.ForcesTestPlayability(active, __0)
+            && !NativeUIProjection.ForcesWildPlayability(active, __0)
             && !NativeUIProjection.ForcesHeroPlayability(active, __0)) return true;
         __result = true; return false;
     }
     private static bool CorePlayableDef(EntityDef __0, ref bool __result) => CorePlayable(__0?.GetCardId(), ref __result);
 #endif
+
+    private static void ProjectCoreLockReason(CollectionCardVisual __instance, CollectionCardVisual.LockType __0,
+        CollectionCardLock ___m_cardLock)
+    {
+        // Native clears the lock for zero-copy cards. Use its lock plate for the hint without changing the tile's lock state.
+        if (!active || Profile == null || ___m_cardLock == null || __0 != CollectionCardVisual.LockType.NONE
+            || !__instance.IsShown() || __instance.GetVisualType() != CollectionUtils.ViewMode.CARDS) return;
+        Actor actor = __instance.GetActor();
+        string id = actor?.GetEntityDef()?.GetCardId();
+        if (!LocalCoreProgression.IsAvailable(id) || actor.GetPremium() != TAG_PREMIUM.NORMAL) return;
+        var card = CollectionManager.Get()?.CollectionCard(id, TAG_PREMIUM.NORMAL);
+        if (card == null || card.OwnedCount + card.TrialCount > 0) return;
+        var unlock = NativeUIProjection.LockedCoreUnlock(id, (int)TAG_PREMIUM.NORMAL, Profile.OwnedCount(id));
+        if (unlock != null)
+            ___m_cardLock.UpdateLockVisual(actor, CollectionCardVisual.LockType.NOT_PLAYABLE, CoreLockText(unlock));
+    }
+
+    private static string CoreLockText(CoreUnlock unlock) => unlock.Hero.Length == 0
+        ? LocalUiText.Format("collection.core.combined-level", "Unlocks at combined class level {0}", unlock.Threshold)
+        : LocalUiText.Format("collection.core.class-level", "Unlocks at {0} level {1}",
+            NativeStrings.ClassName(LocalCoreProgression.ClassName(unlock.Hero)), unlock.Threshold);
+
 #if STANDARD_PROOF
     private static bool ProofCardPlayable(string __0, ref bool __result)
     {
@@ -1021,7 +1085,7 @@ internal static partial class NativeUIProbe
             // Standard only weakens the native editor's refusal (the save still refuses it at Play), so it is logged.
             if (owned.TryGetValue(id, out int count) && count > 0 && engineStandard && (!inStandard || nativeWildCard))
                 missingOwned.Add(id + " set=" + set + " standard");
-            else if (count > 0 && !engineStandard && (!inWild || inStandard || !nativeWildCard))
+            else if (count > 0 && !engineStandard && !LocalDecks.IsLegalClassicCard(id) && (!inWild || inStandard || !nativeWildCard))
                 log.LogWarning("NATIVE_FORMAT_WILD_MISMATCH id=" + id + " set=" + set + " inWild=" + inWild + " inStandard=" + inStandard + " nativeWild=" + nativeWildCard);
         }
         audit.Add("#displayableSets\t" + string.Join(",", displayable.Select(set => (int)set + ":" + set)));
@@ -1077,7 +1141,10 @@ internal static partial class NativeUIProbe
     }
 
 
-    internal static LeagueDbfRecord ResolveMedalLeague(LadderPosition ladder, out LadderMedal projected)
+    internal static LeagueDbfRecord ResolveMedalLeague(LadderPosition ladder, out LadderMedal projected, bool classic = false) =>
+        ResolveMedalLeague(ladder, out projected, classic ? LocalProfile.ClassicFormat : LocalProfile.StandardFormat);
+
+    internal static LeagueDbfRecord ResolveMedalLeague(LadderPosition ladder, out LadderMedal projected, string format)
     {
         // Projection of the ledger's LadderState; the native floor flags only drive visuals.
         var leagues = GameDbf.League.GetRecords().Where(r => r != null && r.ID > 0 && r.Ranks.Count > 0)
@@ -1088,7 +1155,7 @@ internal static partial class NativeUIProbe
         {
             int top = record.Ranks.Max(r => r.StarLevel);
             try { projected = LadderRules.Medal(ladder, record.ID, record.Ranks.Select(r => new LadderRankRow {
-                StarLevel = r.StarLevel, Stars = r.Stars, Legend = r.StarLevel == top }), Profile.LadderArrivedByWin, Profile.GrindTier.Ladder); league = record; break; }
+                StarLevel = r.StarLevel, Stars = r.Stars, Legend = r.StarLevel == top }), Profile.ArrivedByWin(format), Profile.GrindTier.Ladder); league = record; break; }
             catch (ArgumentException) { }
         }
         if (projected == null)
@@ -1105,11 +1172,41 @@ internal static partial class NativeUIProbe
     private static void PublishMedal()
     {
         LadderPosition ladder = Profile.Ladder;
-        var league = ResolveMedalLeague(ladder, out LadderMedal projected);
+        var league = ResolveMedalLeague(ladder, out LadderMedal projected, LocalProfile.StandardFormat);
         var ranked = Profile.RankedHistory;
-        var medal = ProjectMedal(projected, ladder.Rating, ranked.Count, ranked.Count(m => m.Result == "Won"));
+        // Season counts read this season's matches only (a cash-in restarts them at zero); the lifetime ledger stays
+        // for the NPC field's Legend numbering.
+        var seasonRanked = Profile.SeasonRankedHistory(LocalProfile.StandardFormat);
+        var medal = ProjectMedal(projected, ladder.Rating, seasonRanked.Count, seasonRanked.Count(m => m.Result == "Won"),
+            format: FormatType.FT_STANDARD, lifetimeGames: ranked.Count, playerRank: Profile.CurrentLegendNumber(LocalProfile.StandardFormat));
+        if (LocalDecks.WildEnabled)
+        {
+            var wildLadder = Profile.WildLadder;
+            ResolveMedalLeague(wildLadder, out var wildNumbers, LocalProfile.WildFormat);
+            var wildHistory = Profile.WildRankedHistory;
+            var wildSeason = Profile.SeasonRankedHistory(LocalProfile.WildFormat);
+            var wildPacket = ProjectMedal(wildNumbers, wildLadder.Rating, wildSeason.Count,
+                wildSeason.Count(m => m.Result == "Won"), format: FormatType.FT_WILD, lifetimeGames: wildHistory.Count, playerRank: Profile.WildLegendNumber);
+            medal.MedalData[FormatType.FT_WILD] = wildPacket.MedalData[FormatType.FT_WILD];
+        }
+        else
+        {
+            var wildFallback = ProjectMedal(projected, ladder.Rating, seasonRanked.Count, seasonRanked.Count(m => m.Result == "Won"),
+                format: FormatType.FT_WILD, lifetimeGames: ranked.Count, playerRank: Profile.CurrentLegendNumber(LocalProfile.StandardFormat));
+            medal.MedalData[FormatType.FT_WILD] = wildFallback.MedalData[FormatType.FT_WILD];
+        }
+        if (LocalDecks.ClassicStarters.Count != 0)
+        {
+            var classicLadder = Profile.ClassicLadder;
+            ResolveMedalLeague(classicLadder, out var classicNumbers, LocalProfile.ClassicFormat);
+            var classicHistory = Profile.ClassicRankedHistory;
+            var classicSeason = Profile.SeasonRankedHistory(LocalProfile.ClassicFormat);
+            var classicPacket = ProjectMedal(classicNumbers, classicLadder.Rating, classicSeason.Count,
+                classicSeason.Count(m => m.Result == "Won"), format: FormatType.FT_CLASSIC, lifetimeGames: classicHistory.Count, playerRank: Profile.ClassicLegendNumber);
+            medal.MedalData.Add(FormatType.FT_CLASSIC, classicPacket.MedalData[FormatType.FT_CLASSIC]);
+        }
         var translated = new MedalInfoTranslator(medal);
-        if (!translated.IsDisplayable() || !translated.GetCurrentMedal(LocalDeckFormat).IsValid())
+        if (!translated.IsDisplayable() || !translated.GetCurrentMedal(FormatType.FT_STANDARD).IsValid())
             throw new InvalidOperationException("Native medal translation invalid");
         var legendRow = league.Ranks.OrderByDescending(r => r.StarLevel).First();
         Publish(medal); log.LogInfo("NATIVE_MEDAL league=" + league.ID + " index=" + ladder.StarIndex + " level=" + projected.StarLevel
@@ -1120,22 +1217,30 @@ internal static partial class NativeUIProbe
 
     // playerLegendRating: set only for an NPC opponent's medal while the player is in Legend; the NPC is then numbered with the
     // player counted beside it (NpcLegendField.OpponentLegendNumber), so the two never share a number.
+    // lifetimeGames: the lifetime ranked count for the NPC field's Legend numbering (defaults to seasonGames); the
+    // packet's SeasonGames/SeasonWins are the caller's season-scoped counts.
+    // playerRank is the settled friendly rank. For an opponent packet it keeps the displayed numbers distinct.
     internal static NetCache.NetCacheMedalInfo ProjectMedal(LadderMedal numbers, double? rating, int seasonGames, int seasonWins,
-        double? playerLegendRating = null)
+        double? playerLegendRating = null, bool classic = false, FormatType? format = null, int? lifetimeGames = null, int? playerRank = null)
     {
+        int lifetime = lifetimeGames ?? seasonGames;
         int? legendRank = !numbers.IsLegend || !rating.HasValue ? null
-            : playerLegendRating.HasValue ? NpcWorldRuntime.OpponentLegendNumber(rating.Value, seasonGames, playerLegendRating)
-            : NpcWorldRuntime.LegendNumber(rating.Value, seasonGames);
+            : playerLegendRating.HasValue ? NpcWorldRuntime.OpponentLegendNumber(rating.Value, lifetime, playerLegendRating)
+            : playerRank ?? NpcWorldRuntime.LegendNumber(rating.Value, lifetime);
+        if (playerLegendRating.HasValue && playerRank.HasValue && legendRank == playerRank)
+            legendRank = playerRank + 1;
         var medal = new NetCache.NetCacheMedalInfo();
-        foreach (FormatType format in new[] { FormatType.FT_STANDARD, FormatType.FT_WILD })
+        FormatType[] formats = format.HasValue ? new[] { format.Value }
+            : classic ? new[] { FormatType.FT_CLASSIC } : new[] { FormatType.FT_STANDARD, FormatType.FT_WILD };
+        foreach (FormatType f in formats)
         {
-            var data = new PegasusUtil.MedalInfoData { FormatType = format, LeagueId = numbers.LeagueId,
+            var data = new PegasusUtil.MedalInfoData { FormatType = f, LeagueId = numbers.LeagueId,
                 StarLevel = numbers.StarLevel, Stars = numbers.Stars, BestStarLevel = numbers.BestStarLevel,
                 StarsPerWin = numbers.StarsPerWin, Streak = numbers.Streak, SeasonId = 0,
                 SeasonGames = seasonGames, SeasonWins = seasonWins };
             // The native translator reads LegendRank only when its setter has marked the field present.
             if (legendRank.HasValue) data.LegendRank = legendRank.Value;
-            medal.MedalData.Add(format, data);
+            medal.MedalData.Add(f, data);
         }
         return medal;
     }
@@ -1407,7 +1512,7 @@ internal static partial class NativeUIProbe
             if (SideboardSignature(custom.Sideboards) != SideboardSignature(ReadSideboards(native)))
                 throw new InvalidOperationException("Native sideboard differs from saved selections.");
             NativeUIProjection.ValidateDraftProjection(native.ID, custom.Name, custom.Hero, custom.Cards.ToArray(),
-                native.Name, NativeBaseHero(native), ids, NativeUIProjection.TotalOwned(Profile));
+                native.Name, NativeBaseHero(native), ids, NativeUIProjection.TotalOwned(Profile), custom.Format);
         }
         if (native.Name != (custom?.Name ?? "Loaner: " + local.Name) || NativeBaseHero(native) != local.Hero
             || !ids.OrderBy(id => id).SequenceEqual(local.CardIds.OrderBy(id => id)))
@@ -1427,11 +1532,8 @@ internal static partial class NativeUIProbe
             tray.OverridePlayButtonCallback(OnPlay); boundButton = button; log.LogInfo("NATIVE_PICKER Play bound to durable start");
         }
         var native = tray?.GetSelectedCollectionDeck();
-        if (native != null)
-        {
-            ValidateNative(native);
+        if (native != null && TryValidatePickerSelection(native, "bind") != null)
             selected = native.ID + "|" + native.Name + "|" + native.HeroCardID + "|" + string.Join(",", native.GetCardsWithCardID().OrderBy(id => id));
-        }
     }
     // The ledger key a match on this native deck settles under (what StartPicked passes to LocalLadder.StartSelected); null when unmapped.
     internal static string DeckKeyOf(CollectionDeck native)
@@ -1455,15 +1557,49 @@ internal static partial class NativeUIProbe
             var tray = UnityEngine.Object.FindFirstObjectByType<DeckPickerTrayDisplay>();
             var native = tray?.GetSelectedCollectionDeck();
             selected = "";
-            var local = ValidateNative(native);
+            var local = TryValidatePickerSelection(native, "play");
+            if (local == null)
+            {
+                DialogManager.Get()?.ShowPopup(new AlertPopup.PopupInfo {
+                    m_headerText = "Deck Unavailable", m_text = "This starter deck can't be played right now. Choose another deck.",
+                    m_responseDisplay = AlertPopup.ResponseDisplay.OK
+                });
+                return;
+            }
             selected = native.ID + "|" + native.Name + "|" + native.HeroCardID + "|" + string.Join(",", native.GetCardsWithCardID().OrderBy(id => id));
             LocalCustomDeck custom = Profile.GetDraft(native.ID);
-            var wild = custom == null ? Array.Empty<string>() : Profile.WildCards(custom.Id);
+            var wild = custom == null || local.IsClassic || local.IsWild ? Array.Empty<string>() : Profile.WildCards(custom.Id);
             string format = custom?.Format ?? LocalProfile.StandardFormat;
-            if (format != LocalProfile.StandardFormat) {
+            if (format != LocalProfile.StandardFormat && format != LocalProfile.ClassicFormat && format != LocalProfile.WildFormat) {
                 log.LogInfo("NATIVE_PICKER_FORMAT_REFUSED deck=" + custom.Id + " format=" + format);
                 DialogManager.Get()?.ShowPopup(new AlertPopup.PopupInfo {
                     m_headerText = NativeStandardText.FormatDeckHeader, m_text = NativeStandardText.FormatDeckBody(format),
+                    m_responseDisplay = AlertPopup.ResponseDisplay.OK
+                });
+                return;
+            }
+            if (local.IsClassic && !NativeFormatLock.ClassicPlayAvailable) {
+                DialogManager.Get()?.ShowPopup(new AlertPopup.PopupInfo {
+                    m_headerText = NativeStandardText.FormatDeckHeader, m_text = "Classic play is not available on this client.",
+                    m_responseDisplay = AlertPopup.ResponseDisplay.OK
+                });
+                return;
+            }
+            if (local.IsWild && !NativeFormatLock.WildPlayAvailable) {
+                DialogManager.Get()?.ShowPopup(new AlertPopup.PopupInfo {
+                    m_headerText = NativeStandardText.FormatDeckHeader, m_text = "Wild play is not available on this client.",
+                    m_responseDisplay = AlertPopup.ResponseDisplay.OK
+                });
+                return;
+            }
+            var selectedFormat = Options.GetFormatType();
+            bool formatMismatch = !NativeUIProjection.CasualPlayMode && (
+                selectedFormat == FormatType.FT_CLASSIC ? !local.IsClassic
+                : selectedFormat == FormatType.FT_WILD ? local.IsClassic
+                : (local.IsClassic || local.IsWild));
+            if (formatMismatch) {
+                DialogManager.Get()?.ShowPopup(new AlertPopup.PopupInfo {
+                    m_headerText = NativeStandardText.FormatDeckHeader, m_text = "Choose a deck for the selected ranked format.",
                     m_responseDisplay = AlertPopup.ResponseDisplay.OK
                 });
                 return;
@@ -1485,12 +1621,13 @@ internal static partial class NativeUIProbe
             }
             if (custom != null)
                 NativeUIProjection.ValidateCustomSelection(native.ID, custom.Hero, custom.Cards.ToArray(),
-                    NativeBaseHero(native), native.GetCardsWithCardID().ToArray(), NativeUIProjection.TotalOwned(Profile));
+                    NativeBaseHero(native), native.GetCardsWithCardID().ToArray(), NativeUIProjection.TotalOwned(Profile), custom.Format);
             lastSelectedId = native.ID;
             bool casual = NativeUIProjection.CasualPlayMode;
-            log.LogInfo((rematch ? "NATIVE_PICKER_REMATCH " : "NATIVE_PICKER_START ") + selected + (casual ? " mode=Casual" : ""));
+            bool wildQueue = !local.IsClassic && (local.IsWild || (!casual && selectedFormat == FormatType.FT_WILD));
+            log.LogInfo((rematch ? "NATIVE_PICKER_REMATCH " : "NATIVE_PICKER_START ") + selected + (casual ? " mode=Casual" : wildQueue ? " mode=Wild" : ""));
             LocalLadder.StartSelected(LocalDeckRecord.KeyFor(custom != null, native.ID, local.Id), local, custom != null,
-                nativeMatchmaking: true, rematch: rematch, casual: casual);
+                nativeMatchmaking: true, rematch: rematch, casual: casual, wild: wildQueue);
         }
         catch (Exception error) { Fail(error); }
     }
@@ -1522,6 +1659,8 @@ internal static partial class NativeUIProbe
             Fail(new InvalidOperationException("Local HUB dependencies were not ready"));
             return false;
         }
+        // Collection's hero picker can temporarily use a different format than the saved Play preference.
+        NativeFormatLock.Restore(Profile);
         if (boundHubBox != box)
         {
             if (boundHubBox != null) boundHubBox.RemoveButtonPressListener(OnLocalHubButton);
@@ -1557,7 +1696,11 @@ internal static partial class NativeUIProbe
             CollectionManager.Get().NotifyOfBoxTransitionStart();
             Navigate(SceneMgr.Mode.COLLECTIONMANAGER);
         }
-        else if (route == NativeMenuTarget.Arena) Navigate(SceneMgr.Mode.DRAFT);
+        else if (route == NativeMenuTarget.Arena)
+        {
+            if (Profile != null && ArenaServiceRegistry.Current is ArenaService) NativeArenaMenu.Open(Profile);
+            else Navigate(SceneMgr.Mode.DRAFT);
+        }
         else if (route == NativeMenuTarget.Pack) Navigate(SceneMgr.Mode.PACKOPENING);
         else if (route == NativeMenuTarget.LocalShop) { } // NativeShop raised this press after opening the local shop.
         else if (route == NativeMenuTarget.Modes) NativeModesMenu.Open();
@@ -1637,6 +1780,7 @@ internal static partial class NativeUIProbe
                 PublishMedal();
                 if (lastSelectedId != 0) Options.Get().SetLong(Option.LAST_CUSTOM_DECK_CHOSEN, lastSelectedId);
             }
+            NativeArenaMenu.Close();
             target = mode; sceneWaiting = true; sceneBegan = Time.realtimeSinceStartup;
             State("Loading:" + mode);
             var transition = new JobDefinition("NativeUI.StageScene", StageScene(mode), Array.Empty<IJobDependency>());
@@ -1756,7 +1900,7 @@ internal static partial class NativeUIProbe
         var manager = CollectionManager.Get() ?? throw new InvalidOperationException("Native collection unavailable during pack commit");
         var rewards = NativeUIProjection.PackGrantDeltas(Profile, grants,
             (id, premium) => manager.GetOwnedCount(id, (TAG_PREMIUM)premium))
-            .Select(card => new CardRewardData(card.Id, (TAG_PREMIUM)card.Premium, card.Count)).ToList();
+            .Select(card => NativeClientApi.CardReward(card.Id, (TAG_PREMIUM)card.Premium, card.Count)).ToList();
         if (rewards.Count != 0) manager.AddCardRewards(rewards, true);
         var verified = new List<string>();
         foreach (var pair in grants.OrderBy(pair => pair.Key, StringComparer.Ordinal))
@@ -1767,7 +1911,7 @@ internal static partial class NativeUIProbe
             if (actual != expected) throw new InvalidOperationException("Native collection refresh mismatch: " + pair.Key);
             verified.Add(pair.Key + ":+" + pair.Value + "=" + actual);
         }
-        ReprojectCraftingDecks(grants.Keys.Select(key => LocalPackCard.FromKey(key).Id), true);
+        ReprojectCraftingDecks(grants.Keys.SelectMany(key => LocalDecks.VisibleCollectionPrintings(LocalPackCard.FromKey(key).Id)), true);
         liveGrantProof = rewards.Count == 0 ? "newGrants=none;duplicatesOnly=true" : "newGrants=" + string.Join(",", verified);
     }
     // Premium copies granted at settlement/reconcile; per version, add-only.
@@ -1777,7 +1921,7 @@ internal static partial class NativeUIProbe
         var manager = CollectionManager.Get() ?? throw new InvalidOperationException("Native collection unavailable for premium grants.");
         var deltas = NativeUIProjection.PremiumGrantDeltas(Profile.OwnedCards,
             (id, premium) => manager.GetOwnedCount(id, (TAG_PREMIUM)premium), Heroes.Contains);
-        if (deltas.Count > 0) manager.AddCardRewards(deltas.Select(delta => new CardRewardData(delta.Id, (TAG_PREMIUM)delta.Premium, delta.Count)).ToList(), true);
+        if (deltas.Count > 0) manager.AddCardRewards(deltas.Select(delta => NativeClientApi.CardReward(delta.Id, (TAG_PREMIUM)delta.Premium, delta.Count)).ToList(), true);
         foreach (var delta in deltas)
             if (manager.GetOwnedCount(delta.Id, (TAG_PREMIUM)delta.Premium) < Profile.OwnedCount(delta.Id, delta.Premium))
                 throw new InvalidOperationException("Native premium refresh mismatch: " + delta.Id + "/" + delta.Premium);
@@ -2073,8 +2217,10 @@ internal static partial class NativeUIProbe
     {
         if (!__state) return;
         massPageReceipt = null; massPageReady = false; massRevealAllStarted = false;
-        replayRunning = false; massBoosterFed = false; replayArmed = true; armedPack = null; revealDirector = null;
+        massHighlightsFinished = false; massSummaryDismissed = false; doneAcknowledged = false;
+        replayRunning = false; massBoosterFed = false; replayArmed = true; revealDirector = null;
         PublishBoosters();
+        armedPack = null;
         State("RevealComplete:ready for next pack");
     }
     private static int onboardingReads, onboardingUnseen, dkReads;
@@ -2083,7 +2229,8 @@ internal static partial class NativeUIProbe
     internal static object TipsState() => new Dictionary<string, object>
     {
         ["onboardingReads"] = onboardingReads, ["onboardingUnseen"] = onboardingUnseen,
-        ["lastUnseen"] = lastUnseen, ["dkReads"] = dkReads, ["dkShown"] = dkShown.ToArray(), ["dkSeenMask"] = Profile?.SeenDeathKnightTips ?? 0
+        ["lastUnseen"] = lastUnseen, ["dkReads"] = dkReads, ["dkShown"] = dkShown.ToArray(), ["dkSeenMask"] = Profile?.SeenDeathKnightTips ?? 0,
+        ["removeCardTipSeen"] = Profile?.SeenRemoveCardTip ?? false
     };
     private static bool DeathKnightTipSeen(GameSaveKeySubkeyId __0, ref bool __result)
     {
@@ -2105,10 +2252,36 @@ internal static partial class NativeUIProbe
         catch (Exception error) { log.LogWarning("NATIVE_UI DK tutorial flag not saved: " + error.Message); }
         return false;
     }
+    // #272: Options.SetBool(HAS_REMOVED_CARD_FROM_DECK, true) runs when the player drags a card out of a deck
+    // (CollectionInputMgr.GrabCardTile). Offline that server flag never persists, so the tip reappeared on every deck
+    // open; persist it per save and let the native in-memory write continue.
+    private static bool MarkRemoveCardTipSeen(Option __0, bool __1)
+    {
+        if (!IsolatedLaunch || Profile == null || !__1 || __0.ToString() != "HAS_REMOVED_CARD_FROM_DECK") return true;
+        try { Profile.MarkRemoveCardTipSeen(); }
+        catch (Exception error) { log.LogWarning("NATIVE_UI remove-card tip flag not saved: " + error.Message); }
+        return true;
+    }
+    // #184: retail compares tiles that survived the search, so Legacy-only and craftable-only results keep Classic.
+    private static void MergeClassicReprints(List<CollectibleCard> __0)
+    {
+        if (!active || __0 == null || __0.Count == 0) return;
+        var listed = new Dictionary<(string, int), int>(__0.Count);
+        foreach (CollectibleCard tile in __0)
+            if (tile != null && tile.CardId != null && !listed.ContainsKey((tile.CardId, (int)tile.PremiumType)))
+                listed[(tile.CardId, (int)tile.PremiumType)] = tile.OwnedCount;
+        Func<string, int, int> listedOwnedCount = (id, premium) => listed.TryGetValue((id, premium), out int owned) ? owned : -1;
+        for (int i = __0.Count - 1; i >= 0; i--)
+        {
+            CollectibleCard card = __0[i];
+            if (card != null && NativeUIProjection.MergesIntoCoreReprint(card.CardId, (int)card.PremiumType, card.OwnedCount, listedOwnedCount))
+                __0.RemoveAt(i);
+        }
+    }
     private static bool OnboardingOption(Option option, ref bool val, ref bool __result)
     {
         string name = option.ToString();
-        if (!NativeUIProjection.TryGetOnboardingOption(IsolatedLaunch, name, out bool value)) return true;
+        if (!NativeUIProjection.TryGetOnboardingOption(IsolatedLaunch, Profile?.SeenRemoveCardTip ?? false, name, out bool value)) return true;
         onboardingReads++;
         if (!value && name != "IN_RANKED_PLAY_MODE") { onboardingUnseen++; lastUnseen = name; }
         val = value;
@@ -2141,15 +2314,21 @@ internal static partial class NativeUIProbe
             && (NativeUIProjection.AllowedPreferenceSave(r.Key.ToString(), r.Subkey.ToString(), r.Long_Values) || NativeRunModes.OwnsKey(r.Key)));
         try
         {
-            if (valid) foreach (var request in __0)
+            // A batch that writes a paused run mode's key is refused whole before any of it is written or served, and answered
+            // as a failed save like a refused run write: the client is told the whole batch failed.
+            if (valid && RunCatalog.WritesPausedRun(__0.Select(r => (int)r.Key)))
+            {
+                valid = false;
+                log.LogWarning("NATIVE_UI refused a save batch that writes a paused run mode's key");
+            }
+            else if (valid) foreach (var request in __0)
             {
                 if (NativeRunModes.OwnsKey(request.Key))
                 {
                     // A run write the save refuses (a busy file, a fight still marked) is answered as a failed save: the screen
                     // stays and the client can write it again. It is no gap in what is served here, so it does not block the UI.
                     if (!NativeRunModes.TryWrite(request)) { valid = false; continue; }
-                    SaveLocal(request);
-                    NativeRunModes.Serve(request.Key, GameSaveDataManager.Get().ApplyGameSaveDataUpdate);
+                    NativeRunModes.RefreshSaveKey(request.Key);
                     continue;
                 }
                 EnsurePreference(request.Key);
@@ -2614,6 +2793,103 @@ internal static partial class NativeUIProbe
 #endif
     }
 
+    private static bool LegacyPackName(BoosterDbfRecord __instance, ref DbfLocValue __result)
+    {
+        if (!active || __instance.ID != FairPackRules.LegacyBoosterId) return true;
+        __result = new DbfLocValue();
+        __result.SetString("Legacy Pack");
+        return false;
+    }
+
     internal static bool SceneSettled => ready && !sceneWaiting && SceneMgr.IsInitialized()
         && SceneMgr.Get().IsSceneLoaded() && !SceneMgr.Get().IsTransitionNowOrPending() && SplashScreen.Get() == null;
+
+    private static bool AllowPickerCollection()
+    {
+        if (!active) return true;
+        var scene = SceneMgr.Get();
+        return NativeMenuFlow.PickerCollectionAllowed(scene.IsModeRequested(SceneMgr.Mode.COLLECTIONMANAGER),
+            scene.GetMode() == SceneMgr.Mode.TOURNAMENT && scene.IsTransitionNowOrPending());
+    }
+
+    // Keep these members after MassBoosterOpened. The binding scanner pins its generated iterator name.
+    // Collection hides the starter slots, but the native manager still needs space for them.
+    internal static int DisplayedDeckLimit(int retail)
+    {
+        try
+        {
+            if (active && ClientChecks.LoanerBindingsAvailable && NativeLoanerPicker.PersonalCollection)
+                return NativeUIProjection.MaximumPersonalDecks;
+        }
+        catch (Exception) { } // Transpiled callers must still get the normal tray limit.
+        return DeckTraySlots(retail);
+    }
+
+    internal static void RememberLoanerTemplate(int templateId)
+    {
+        if (!ClientChecks.LoanerBindingsAvailable || templateId <= 0 || GameSaveDataManager.Get() == null) return;
+        EnsurePreference(GameSaveKeyId.RETURNING_PLAYER_EXPERIENCE);
+        SaveLocal(new GameSaveDataManager.SubkeySaveRequest(GameSaveKeyId.RETURNING_PLAYER_EXPERIENCE,
+            GameSaveKeySubkeyId.LAST_LOANER_DECK_SELECTED_TEMPLATE_ID, templateId));
+    }
+
+    internal static void ProjectClaimedStarter(LocalCustomDeck saved)
+    {
+        var manager = CollectionManager.Get();
+        var owned = Profile.Collection;
+        AddNativeGrants(NativeUIProjection.ShopGrantCounts(owned, saved.Cards.Where(owned.ContainsKey),
+            id => manager.GetOwnedCount(id, TAG_PREMIUM.NORMAL)));
+        ProjectNewPersonalDeck(saved);
+        RefreshCosmetics();
+    }
+
+    internal static int[] VisibleStarterSlots() =>
+        NativeUIProjection.VisibleStarterSlots(SessionLoanerKeys().Where(key => !Profile.RetiredStarter(key)), Profile.HiddenLoaners,
+            LocalDeckFormat == FormatType.FT_CLASSIC);
+
+    // Only the copy gets a loaner template. Collection keeps the original deck and cosmetics.
+    internal static bool TryGetProjectedStarterDeck(string key, out CollectionDeck deck)
+    {
+        deck = null;
+        if (string.IsNullOrEmpty(key) || Profile == null
+            || !LocalProfile.IsHideableLoaner(key)
+            || Profile.IsLoanerHidden(key)
+            || !IsPlayLoanerContext(true)) return false;
+        try
+        {
+            var manager = CollectionManager.Get();
+            var projected = manager?.GetDeck(NativeUIProjection.DeckId(key));
+            if (projected == null || projected.ID != NativeUIProjection.DeckId(key)) return false;
+            ValidateNative(projected);
+            var copy = new CollectionDeck();
+            copy.CopyFrom(projected);
+            copy.ID = projected.ID;
+            deck = copy;
+            return true;
+        }
+        catch (Exception error) when (!(error is OutOfMemoryException)) { return false; }
+    }
+
+    internal static bool IsPlayLoanerContext(bool setupSucceeded) => Profile != null
+        && NativeUIProjection.UsePlayLoanerPicker(
+            SceneMgr.IsInitialized() && SceneMgr.Get().GetMode() == SceneMgr.Mode.TOURNAMENT,
+            LocalDeckFormat == FormatType.FT_STANDARD || LocalDeckFormat == FormatType.FT_WILD
+                || (LocalDeckFormat == FormatType.FT_CLASSIC && NativeFormatLock.ClassicPlayAvailable), setupSucceeded);
+
+    private static readonly HashSet<string> refusedStarterSelections = new HashSet<string>(StringComparer.Ordinal);
+    private static LocalDeck TryValidatePickerSelection(CollectionDeck native, string where)
+    {
+        if (native != null && decks.TryGetValue(native.ID, out var local) && Profile.RetiredStarter(local.Id)) return null;
+        try { return ValidateNative(native); }
+        catch (InvalidOperationException error) when (native != null
+            && IsPlayLoanerContext(ClientChecks.LoanerBindingsAvailable)
+            && NativeUIProjection.HideableLoanerKey(native.ID) != null)
+        {
+            string id = native.ID + "|" + native.Name + "|" + error.Message;
+            if (refusedStarterSelections.Add(id))
+                log.LogWarning("NATIVE_PICKER_STARTER_REFUSED where=" + where + " deck=" + native.ID + "|" + native.Name
+                    + " reason=" + error.Message);
+            return null;
+        }
+    }
 }

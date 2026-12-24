@@ -6,6 +6,8 @@ using System.Linq;
 internal static class NativeShopDecks
 {
     internal const int FirstId = 1800000000, LastId = 1820000000;
+    // Both Play and the shop add rows that survive a trip back to Collection.
+    internal static bool IsInstalledTemplate(int id) => id < FirstId && !NativeUIProjection.IsStarterTemplate(id);
     // An offered Recipe lives on its Deck's page; without an offered Deck it keeps its own tile.
     internal static bool PageVariant(LocalShopProduct product) => product?.Kind == "Recipe"
         && NativeShopPurchase.Products.Any(p => p.Kind == "Deck" && p.RecipeId == product.RecipeId);
@@ -29,8 +31,14 @@ internal static class NativeShopDecks
             rows.Add(new Row { Table = table, Id = rowId, Values = values });
         };
         int hero = cardId(recipe.Hero), heroClass = (int)LocalDecks.HeroClass(recipe.Hero);
-        string description = product.Kind == "Recipe" ? "Recipe only — cards not included; build it in the deck builder"
-            : "Recipe plus missing cards, Core included; saved as a ready-to-play deck";
+        string description = recipe.IsClassic
+            ? (product.Kind == "Recipe" ? "Recipe only — cards not included; build this Classic deck in Collection"
+                : "Recipe plus missing Classic cards; saved as a ready-to-play Classic deck")
+            : recipe.IsWild
+            ? (product.Kind == "Recipe" ? "Recipe only — cards not included; build this Wild deck in Collection"
+                : "Recipe plus missing Wild cards; saved as a ready-to-play Wild deck")
+            : (product.Kind == "Recipe" ? "Recipe only — cards not included; build it in the deck builder"
+                : "Recipe plus missing cards, Core included; saved as a ready-to-play deck");
         // ALT_DESCRIPTION names what is sold and the deck's label. The native page's header line is the selected
         // variant name, not this field, so Details leads with the deck name and label.
         add("Deck", id, new Dictionary<string, object> {
@@ -54,7 +62,7 @@ internal static class NativeShopDecks
         add("DeckTemplate", id, new Dictionary<string, object> {
             ["CLASS_ID"] = heroClass, ["HERO_CARD_ID"] = hero, ["DECK_ID"] = id,
             ["SORT_ORDER"] = product.NativeId, ["DISPLAY_CARD_ID"] = hero, ["DISPLAY_TEXTURE"] = "",
-            ["FORMAT_TYPE"] = 2, ["SOURCE_TYPE"] = 0, ["IS_FREE_REWARD"] = false, ["IS_STARTER_DECK"] = false });
+            ["FORMAT_TYPE"] = recipe.IsClassic ? 3 : recipe.IsWild ? 1 : 2, ["SOURCE_TYPE"] = 0, ["IS_FREE_REWARD"] = false, ["IS_STARTER_DECK"] = false });
         add("SellableDeck", id, new Dictionary<string, object> { ["DECK_TEMPLATE_ID"] = id, ["GOLDEN_NAME"] = DisplayName(product, recipe) });
         return rows;
     }
@@ -65,10 +73,6 @@ internal static class NativeShopDecks
     // "Ready-made deck — Fan favourite, Medium, Midrange" is the longest (49 characters).
     internal static string Header(LocalShopProduct product, DeckRecipe recipe) =>
         (product.Kind == "Recipe" ? "Recipe" : "Ready-made deck") + " — " + RecipeLibrary.Label(recipe);
-    // Shop order within a class (owner 2026-10-29): Meta before Fan favourite, then name.
-    internal static IEnumerable<DeckRecipe> ShopOrder(IEnumerable<DeckRecipe> recipes) =>
-        recipes.OrderBy(recipe => recipe.Tag == "meta" ? 0 : 1).ThenBy(recipe => recipe.Name, StringComparer.OrdinalIgnoreCase);
-
     // Owner 2026-10-25: the native SellableDeck card list cannot mark owned copies, so the deck page's text panel (the
     // product description) says it, from the same MissingCopies the deck quote uses. After the deck name and label, the owned summary comes first so
     // the small panel always shows it, then how the deck plays (recipe previews run 88-144 characters), then missing
@@ -116,7 +120,7 @@ internal static class NativeShopDecks
         string text = label + "You own " + owned + " of " + missing.Needed + " cards. Missing: " + missing.Total
             + " (" + string.Join(", ", groups) + ") — " + price + " gold." + preview;
         var names = missing.Cards.OrderByDescending(card => RarityOrder(card.Rarity)).ThenBy(card => card.Id, StringComparer.Ordinal)
-            .Select(card => SabberStoneCore.Model.Cards.FromId(card.Id).Name + (card.Missing > 1 ? " x" + card.Missing : "")).ToArray();
+            .Select(card => CardName(card.Id) + (card.Missing > 1 ? " x" + card.Missing : "")).ToArray();
         string line = "";
         int shown = 0;
         for (; shown < names.Length; shown++)
@@ -133,6 +137,22 @@ internal static class NativeShopDecks
         : brief ? " Deck kit applied. Full price: " + Gold(price) + "."
         : " Deck kit applied (up to " + Gold(kitGoldCap) + " gold). Full price: " + Gold(price) + " gold.";
     private static string Gold(int value) => value.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
+    private static string CardName(string id)
+    {
+        try { string name = SabberStoneCore.Model.Cards.FromId(id)?.Name; if (!string.IsNullOrEmpty(name)) return name; }
+        catch (KeyNotFoundException) { }
+        if (id != null && id.StartsWith("VAN_", StringComparison.Ordinal))
+        {
+            if (LocalDecks.ClassicLedger.Value.TryGetValue(id, out var classic) && !string.IsNullOrEmpty(classic.Name)) return classic.Name;
+            string baseId = id.Substring(4);
+            foreach (string candidate in new[] { baseId, "CORE_" + baseId, "LEGACY_" + baseId })
+            {
+                try { string name = SabberStoneCore.Model.Cards.FromId(candidate)?.Name; if (!string.IsNullOrEmpty(name)) return name; }
+                catch (KeyNotFoundException) { }
+            }
+        }
+        return id ?? "";
+    }
     private static int RarityOrder(SabberStoneCore.Enums.Rarity rarity) => rarity == SabberStoneCore.Enums.Rarity.FREE ? -1
         : rarity == SabberStoneCore.Enums.Rarity.COMMON ? 0
         : rarity == SabberStoneCore.Enums.Rarity.RARE ? 1 : rarity == SabberStoneCore.Enums.Rarity.EPIC ? 2
@@ -196,7 +216,7 @@ internal static class NativeShopDecks
             foreach (var row in rows.Where(r => r.Table == "DeckTemplate"))
             {
                 // Borrow a native portrait material; DisplayCardId still selects this recipe's hero.
-                var art = GameDbf.DeckTemplate.GetRecords().Where(r => r.ID < FirstId && !string.IsNullOrEmpty(r.DisplayTexture))
+                var art = GameDbf.DeckTemplate.GetRecords().Where(r => IsInstalledTemplate(r.ID) && !string.IsNullOrEmpty(r.DisplayTexture))
                     .OrderByDescending(r => r.ClassId == (int)row.Values["CLASS_ID"]).FirstOrDefault()
                     ?? throw new InvalidOperationException("Native deck portrait material unavailable.");
                 row.Values["DISPLAY_TEXTURE"] = art.DisplayTexture;
@@ -216,6 +236,9 @@ internal static class NativeShopDecks
             default: throw new InvalidOperationException("Unknown shop DBF table.");
         }
     }
+    // Shared DBF insertion path for other synthetic native deck views (such as Core starters in
+    // FreeDeckMgr). It keeps record creation and listener notification consistent with shop rows.
+    internal static void AddSyntheticRow(Row row) => Add(row);
     private static void Add<T>(Dbf<T> table, Row row) where T : DbfRecord, new()
     {
         var record = table.CreateNewRecord();

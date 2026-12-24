@@ -9,7 +9,7 @@ internal static partial class NativeUIProbe
 {
     private static NativeRecipeTemplates recipeTemplates;
     // Also guards direct/stale callbacks if navigation removal or a later refresh fails.
-    private static readonly HashSet<DeckTemplatePicker> committedRecipePickers = new HashSet<DeckTemplatePicker>();
+    private static readonly NativeRecipePickerCommit committedRecipePickers = new NativeRecipePickerCommit();
     private static NativeRecipeTemplates RecipeTemplates => recipeTemplates
         ?? (recipeTemplates = new NativeRecipeTemplates(NativeRecipeLibrary.Current.Recipes));
 
@@ -28,10 +28,21 @@ internal static partial class NativeUIProbe
             postfix: new HarmonyMethod(typeof(NativeUIProbe), nameof(AttachRecipeGuide)));
     }
 
+    // Every format is capped at the picker's button budget (#488): owning more recipes than the 3 native slots
+    // must not blank the picker, so Standard/Wild fill their slots in the shop's display order like Classic does.
+    private static List<CollectionManager.TemplateDeck> PickerTemplates(FormatType format, TAG_CLASS heroClass, int maxSlots = 3)
+    {
+        if (format != FormatType.FT_CLASSIC) return RecipeTemplates.ForClass(Profile.OwnedRecipes, format, heroClass, maxSlots);
+        var ownedShop = FairPackRules.IsKnown(FairPackRules.Classic)
+            ? RecipeTemplates.ForClass(Profile.OwnedRecipes, format, heroClass, maxSlots)
+            : new List<CollectionManager.TemplateDeck>();
+        return NativeRecipeTemplates.MergeClassicTemplates(ownedShop, NativeClassicRecipes.ForClass(heroClass), maxSlots);
+    }
+
     private static bool LocalRecipeTemplates(FormatType __0, TAG_CLASS __1, ref List<CollectionManager.TemplateDeck> __result)
     {
         if (!active) return true;
-        __result = NativeRecipeSafety.OrDefault(() => RecipeTemplates.ForClass(Profile.OwnedRecipes, __0, __1),
+        __result = NativeRecipeSafety.OrDefault(() => PickerTemplates(__0, __1),
             new List<CollectionManager.TemplateDeck>(), LogRecipeFailure);
         return false;
     }
@@ -41,18 +52,17 @@ internal static partial class NativeUIProbe
         if (!active) return;
         NativeRecipeSafety.OrDefault(() => {
             var draft = Profile.GetDraft(CollectionManager.Get()?.GetEditedDeck()?.ID ?? 0);
-            if (draft != null && draft.SourceRecipeId == null && draft.Cards.Count == 0 && draft.Sideboards.Count == 0)
-                committedRecipePickers.Remove(__instance);
-            var templates = RecipeTemplates.ForClass(Profile.OwnedRecipes, __0, __1);
+            committedRecipePickers.OpenDraft(__instance, draft);
             var buttons = (List<DeckTemplatePickerButton>)Field(__instance, "m_pickerButtons");
+            var templates = PickerTemplates(__0, __1, buttons.Count);
             var visible = NativeRecipeTemplates.ButtonVisibility(templates.Count, buttons.Count);
             for (int index = 0; index < buttons.Count; index++)
             {
                 var button = buttons[index];
                 button.gameObject.SetActive(visible[index]);
-                button.SetIsCoreDeck(false);
                 if (!visible[index])
                 {
+                    button.SetIsCoreDeck(false);
                     // ShowPacks visits unused slots too; its default FlyIn reactivates uninitialized packs.
                     button.GetComponent<AnimatedLowPolyPack>().Init(0, button.transform.localPosition,
                         button.transform.localPosition + __instance.m_offscreenPackOffset,
@@ -60,8 +70,10 @@ internal static partial class NativeUIProbe
                     continue;
                 }
                 var template = templates[index];
-                button.SetCardCountText(button.GetOwnedCardCount(), template.m_cardIds.Sum(row => row.Value));
                 var recipe = RecipeTemplates.Recipe(template);
+                if (recipe == null) continue; // Native DBF Classic template already binds installed artwork and labels.
+                button.SetIsCoreDeck(false);
+                button.SetCardCountText(button.GetOwnedCardCount(), template.m_cardIds.Sum(row => row.Value));
                 // No synthetic DBF record: use hero art and decorate runes directly.
                 button.SetDeckArtByCardId(GameUtils.TranslateCardIdToDbId(recipe.Hero), __instance.m_deckArtMaterial, null);
                 bool deathKnight = template.m_class == TAG_CLASS.DEATHKNIGHT;
@@ -106,7 +118,7 @@ internal static partial class NativeUIProbe
 
     private static bool GuardSavedRecipeBack(DeckTemplatePicker __instance, ref bool __result)
     {
-        if (!active || !committedRecipePickers.Contains(__instance)) return true;
+        if (!active || !committedRecipePickers.IsSaved(__instance)) return true;
         __result = true;
         return false;
     }
@@ -128,7 +140,7 @@ internal static partial class NativeUIProbe
             if (display != null)
             {
                 var picker = CurrentRecipePicker(display);
-                RecoverRecipePicker(picker, committedRecipePickers.Contains(picker));
+                RecoverRecipePicker(picker, committedRecipePickers.IsSaved(picker));
             }
             return true;
         }, false, LogRecipeFailure);
@@ -147,7 +159,7 @@ internal static partial class NativeUIProbe
     private static bool ChooseLocalRecipe(DeckTemplatePicker __instance)
     {
         if (!active) return true;
-        if (committedRecipePickers.Contains(__instance)) return false;
+        if (committedRecipePickers.IsSaved(__instance)) return false;
         bool committed = false;
         long id = 0;
         string stage = "prepare";
@@ -168,15 +180,23 @@ internal static partial class NativeUIProbe
             id = working.ID;
             var prior = manager.GetBaseDeck(id) ?? throw new InvalidOperationException("Recipe base deck unavailable.");
             var header = DeckHeaders().Decks.Single(row => row.ID == id);
-            var prepared = NativeRecipeTemplates.PrepareChoice(NativeRecipeLibrary.Current, recipe,
-                Profile.GetDraft(id), Profile.OwnedRecipes, cardId => manager.GetTotalOwnedCount(cardId), Profile.OwnedCount);
-            // Commit before filling native slots or firing callbacks; failed writes leave native draft untouched.
             stage = "commit";
-            var saved = Profile.SaveDeckFromRecipe(recipe.Id, prepared, id);
+            LocalCustomDeck saved;
+            if (recipe != null)
+            {
+                var prepared = NativeRecipeTemplates.PrepareChoice(NativeRecipeLibrary.Current, recipe,
+                    Profile.GetDraft(id), Profile.OwnedRecipes, cardId => manager.GetTotalOwnedCount(cardId), Profile.OwnedCount);
+                saved = Profile.SaveDeckFromRecipe(recipe.Id, prepared, id);
+            }
+            else if (selectedTemplate?.m_formatType == FormatType.FT_CLASSIC)
+                saved = NativeClassicRecipes.Save(Profile, id, selectedTemplate);
+            else
+                throw new InvalidOperationException("Recipe is not owned or no longer available.");
+            string recipeId = recipe?.Id ?? ("classic-" + selectedTemplate.m_deckTemplateId);
             committed = true;
-            committedRecipePickers.Add(__instance);
+            committedRecipePickers.MarkSaved(__instance, id);
             Navigation.RemoveHandler(__instance.OnNavigateBack);
-            decks[id] = LocalProfile.LedgerDeck(saved.Name, saved.Hero, saved.Cards, saved.Sideboards, false);
+            decks[id] = LocalProfile.LedgerDeck(saved.Name, saved.Hero, saved.Cards, saved.Sideboards, false, saved.Format);
             stage = "fill-native";
             // CommitFakeDeckChanges uses CopyContents/AddCardsFrom, which rejects unowned sideboard cards.
             // Fill the real working deck with allowInvalid, preserving both main and sideboard ghosts.
@@ -204,9 +224,9 @@ internal static partial class NativeUIProbe
             if (working.HasClass(TAG_CLASS.DEATHKNIGHT))
                 TutorialDeathKnightDeckBuilding.ShowTutorial(UIVoiceLinesManager.TriggerType.STARTED_EDITING_DEATH_KNIGHT_DECK);
             editedDraftId = id;
-            lastDeckOperation = "recipe:" + recipe.Id + ":" + id;
+            lastDeckOperation = "recipe:" + recipeId + ":" + id;
             lastDeckError = "";
-            log?.LogInfo("NATIVE_RECIPE chosen recipe=" + recipe.Id + " deck=" + id);
+            log?.LogInfo("NATIVE_RECIPE chosen recipe=" + recipeId + " deck=" + id);
         }
         catch (Exception error)
         {

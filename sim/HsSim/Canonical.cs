@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Collections.Concurrent;
 using Type = System.Type;
 using System.Globalization;
 using System.Reflection;
@@ -18,7 +19,7 @@ using Game = SabberStoneCore.Model.Game;
 public static class Canonical
 {
     private sealed record StateEntity(int Id, string CardId, int Zone, int Controller, Dictionary<GameTag, int> Tags);
-    private static readonly Dictionary<Type, MemberInfo[]> Members = new();
+    private static readonly ConcurrentDictionary<Type, MemberInfo[]> Members = new();
     private sealed class Decisions
     {
         public readonly StringBuilder Text = new();
@@ -65,20 +66,19 @@ public static class Canonical
             return;
         }
         Type type = value.GetType();
-        if (!Members.TryGetValue(type, out MemberInfo[] members))
-        {
-            members = type.GetProperties(BindingFlags.Instance | BindingFlags.Public)
+        MemberInfo[] members = Members.GetOrAdd(type, static t =>
+            t.GetProperties(BindingFlags.Instance | BindingFlags.Public)
                 .Where(property => property.CanRead && property.GetIndexParameters().Length == 0).Cast<MemberInfo>()
-                .Concat(type.GetFields(BindingFlags.Instance | BindingFlags.Public))
-                .OrderBy(member => member.Name, StringComparer.Ordinal).ToArray();
-            Members.Add(type, members);
-        }
+                .Concat(t.GetFields(BindingFlags.Instance | BindingFlags.Public))
+                .OrderBy(member => member.Name, StringComparer.Ordinal).ToArray());
         writer.WriteStartObject();
         writer.WriteString("type", type.Name);
         foreach (MemberInfo member in members)
         {
             // PlayerTaskList is the engine's resolution cache, not part of the client packet.
             if (value is PowerAllOptions && member.Name == nameof(PowerAllOptions.PlayerTaskList)) continue;
+            if (value is PowerSubOption subOption && ((member.Name == nameof(PowerSubOption.PlayError) && subOption.PlayError == 0)
+                || (member.Name == nameof(PowerSubOption.PlayErrorParam) && subOption.PlayErrorParam == 0))) continue;
             writer.WritePropertyName(member.Name);
             if (packetIndex.HasValue && member.Name == "Index" && value is PowerAllOptions or PowerEntityChoices)
                 writer.WriteNumberValue(packetIndex.Value);
@@ -152,7 +152,12 @@ public static class Canonical
         });
     }
 
-    public static string State(Game game)
+    public static string State(Game game) => State(game, recorded: false);
+
+    // Published replay schemas use the original ledger fields for their state fingerprint.
+    internal static string RecordedState(Game game) => State(game, recorded: true);
+
+    private static string State(Game game, bool recorded)
     {
         var text = new StringBuilder();
         IEnumerable<IEntity> entities = new IEntity[] { game, game.Player1, game.Player2 }
@@ -161,7 +166,16 @@ public static class Canonical
         {
             // Enchantment.GetEnumerator is unimplemented; merge keys directly, read effective values for auras.
             // Missing tags read as zero; explicit zero storage is not a behavioral difference.
-            var tags = entity.Card.Tags.Keys.Concat(entity.NativeTags.Keys).Concat(AuraKeys(entity)).Distinct().OrderBy(tag => (int)tag)
+            var keys = entity.Card.Tags.Keys.Concat(entity.NativeTags.Keys).Concat(AuraKeys(entity)).Distinct();
+#if SOURCE_ENGINE
+            // Existing recorded fingerprints included this counter only in Monster Hunt.
+            if (recorded && entity is Controller && !game.MonsterHunt)
+                keys = keys.Where(tag => tag != SabberStoneCore.Actions.CardClassRules.NonRogueHandEntries);
+#endif
+            // Ignore visibility assigned to a specific enchantment actor in published fingerprints.
+            if (recorded && entity is Enchantment && !entity.Card.Tags.ContainsKey(GameTag.ENCHANTMENT_INVISIBLE))
+                keys = keys.Where(tag => tag != GameTag.ENCHANTMENT_INVISIBLE);
+            var tags = keys.OrderBy(tag => (int)tag)
                 .Select(tag => new KeyValuePair<GameTag, int>(tag, entity[tag])).Where(pair => pair.Value != 0)
                 .ToDictionary(pair => pair.Key, pair => pair.Value);
             text.Append(Value(new StateEntity(entity.Id, entity.Card?.Id,
@@ -177,7 +191,7 @@ public static class Canonical
         }
 #if SOURCE_ENGINE
         if (game.HistoryFacts.HasConsumers)
-            text.Append("|history-facts-v1:").Append(game.HistoryFacts.CanonicalText()).Append('\n');
+            text.Append("|history-facts-v1:").Append(game.HistoryFacts.CanonicalText(includeDeathrattle: !recorded)).Append('\n');
 #endif
         return text.ToString();
     }

@@ -20,6 +20,7 @@ using SabberStoneCore.Enums;
 using SabberStoneCore.Kettle;
 using SabberStoneCore.Loader;
 using SabberStoneCore.Tasks.PlayerTasks;
+using SabberStoneCore.Tasks.SimpleTasks;
 using SabberStoneCore.Model.Zones;
 
 namespace SabberStoneCore.Model.Entities
@@ -82,6 +83,9 @@ namespace SabberStoneCore.Model.Entities
 
 
 		public readonly List<Card> CardsPlayedThisTurn;
+
+		/// <summary>Card definitions dealt after the mulligan, in hand order.</summary>
+		public IReadOnlyList<Card> OpeningHand => Actions.TurnQueueRules.MulliganHand(this);
 		public readonly List<PlayHistoryEntry> PlayHistory;
         public readonly Queue<(string CardId, int CreatorId)> PendingQuestRewards = new Queue<(string, int)>();
 		private Card[] _cardsPlayedPreviousTurn;
@@ -95,6 +99,25 @@ namespace SabberStoneCore.Model.Entities
 		/// Initial cards that are in the deck of the controller.
 		/// </summary>
 		public List<Card> DeckCards { get; internal set; } = new List<Card>();
+
+		/// <summary>
+		/// Optional override for conditional generation unlocks when <see cref="DeckCards"/> is redacted in a fair-view clone.
+		/// </summary>
+		public GenerationBans.Groups? GenerationUnlocksOverride { get; set; }
+
+		// A fair view retains only its owner's answer. Private controller tags already follow
+		// exact/simulation clones and snapshots without changing the saved field layout.
+		public const GameTag SingletonOverride = (GameTag)32605;
+		public bool StartedWithoutDuplicates => NativeTags.ContainsKey(SingletonOverride)
+			|| DeckCards.GroupBy(card => card.Identity).All(group => group.Count() == 1);
+
+		public void PrepareFairDeckView(bool owner)
+		{
+			GenerationUnlocksOverride = owner ? GenerationBans.Unlocked(this) : (GenerationBans.Groups?)null;
+			// Repeated unknowns already represent a non-singleton deck.
+			if (owner && StartedWithoutDuplicates) NativeTags[SingletonOverride] = 1;
+			else NativeTags.Remove(SingletonOverride);
+		}
 
 		/// <summary>
 		/// Base class of the controller.
@@ -181,8 +204,9 @@ namespace SabberStoneCore.Model.Entities
 				// 1000 plus the few higher ones the client reads. Other controller tags, including all engine-private
 				// state stored here, must not be published. 4806 is the Silver Hand Recruit health bonus (MEND_801)
 				// that the client's card-text builder reads.
-				if (_history && ((int)t < 1000 || t == Actions.HeraldRules.Progress || t == Actions.HeraldRules.Profile || t == GameTag.IMBUE ||
-					t == GameTag.CORPSES || t == GameTag.CORPSES_SPENT_THIS_GAME || t == (GameTag)4806 || t == Actions.BasicHeroPowerRules.SecondaryEntity))
+				if (_history && Game.PowerHistory != null && Game.PowerHistory.Enabled && ((int)t < 1000 || t == Actions.HeraldRules.Progress || t == Actions.HeraldRules.Profile || t == GameTag.IMBUE ||
+					t == GameTag.CORPSES || t == GameTag.CORPSES_SPENT_THIS_GAME || t == (GameTag)4806 || t == Actions.BasicHeroPowerRules.SecondaryEntity ||
+					t == GameTag.PROXY_GALAKROND || t == GameTag.NUM_HERO_POWER_DAMAGE_THIS_GAME))
 					if (value + ControllerAuraEffects[t] != this[t])
 						Game.PowerHistory.Add(PowerHistoryBuilder.TagChange(Id, t, value));
 
@@ -256,6 +280,7 @@ namespace SabberStoneCore.Model.Entities
 			controller.BoardZone.Stamp(BoardZone);
 
 			DeckCards = new List<Card>(controller.DeckCards);
+			GenerationUnlocksOverride = controller.GenerationUnlocksOverride;
 			BaseClass = controller.BaseClass;
 
 			ControlledZones = new ControlledZones(this);
@@ -265,7 +290,9 @@ namespace SabberStoneCore.Model.Entities
             PendingQuestRewards = new Queue<(string, int)>(controller.PendingQuestRewards);
 			DiscardedEntities = new List<int>(controller.DiscardedEntities);
 			CardsPlayedThisTurn = new List<Card>(controller.CardsPlayedThisTurn);
-			_cardsPlayedPreviousTurn = (Card[])controller._cardsPlayedPreviousTurn.Clone();
+			_cardsPlayedPreviousTurn = controller._cardsPlayedPreviousTurn.Length == 0
+				? Array.Empty<Card>()
+				: (Card[])controller._cardsPlayedPreviousTurn.Clone();
 
 			// Cloning applied enchantments.
 			{
@@ -323,7 +350,6 @@ namespace SabberStoneCore.Model.Entities
 		{
 			// remove hero and place it to the setaside zone
 			int[] playerbound = Hero == null ? null : Actions.PlayerboundHeroTags.Take(Hero);
-			Weapon weapon = null;
 			AuraEffects auraEffects = null;
 			Hero previousHero = Hero;
 			if  (Hero != null)
@@ -334,10 +360,6 @@ namespace SabberStoneCore.Model.Entities
 				//Hero[GameTag.NUM_ATTACKS_THIS_TURN ] = 0;
 				//Hero[GameTag.DAMAGE] = 0;
 				//Hero[GameTag.REVEALED] = 1;
-				if (Hero.Weapon != null)
-				{
-					weapon = Hero.Weapon;
-				}
 
 				auraEffects = Hero.AuraEffects;
 			}
@@ -349,7 +371,7 @@ namespace SabberStoneCore.Model.Entities
             if (playerbound != null) Actions.PlayerboundHeroTags.Give(Hero, playerbound);
 			Hero.HeroPower = FromCard(this, powerCard ?? Cards.FromAssetId(Hero[GameTag.HERO_POWER]),
 				new EntityData { [GameTag.CREATOR] = Hero.Id }) as HeroPower;
-			Hero.Weapon = weapon;
+			Hero.InheritWeapon(previousHero);
 			Hero.AuraEffects = auraEffects;
 			Actions.CorpseRules.CarryPlayerDeathrattle(previousHero, Hero);
 		}
@@ -413,6 +435,7 @@ namespace SabberStoneCore.Model.Entities
 
 			//	EndTurnTask
 			var allOptions = new List<PlayerTask>(20) { EndTurnTask.Any(this) };
+			if (Actions.PlayLockRules.BlocksTurnActions(this)) return allOptions;
 
 			#region PlayCardTasks
 			int mana = RemainingMana;
@@ -437,7 +460,8 @@ namespace SabberStoneCore.Model.Entities
 				else
 				{
 					IPlayable[] playables = handSpan[i].ChooseOnePlayables;
-					for (int j = 1; j < 3; j++)
+					int count = Game.LegacyTwoBranchReplay ? 2 : playables.Length;
+					for (int j = 1; j <= count; j++)
 						GetPlayCardTasks(handSpan[i], playables[j - 1], j);
 				}
 			}
@@ -449,7 +473,8 @@ namespace SabberStoneCore.Model.Entities
 			Card heroPowerCard = power.Card;
             int powerId = power == Hero.HeroPower ? 0 : power.Id;
 			if (!power.IsExhausted && Actions.CostRules.CanPay(this, Actions.CostRules.Quote(this, power)) &&
-			    !HeroPowerDisabled && !power.IsPassiveHeroPower && Actions.ImbueRules.CanPlay(this, heroPowerCard))
+			    !HeroPowerDisabled && !power.IsPassiveHeroPower && power.TemporalLoopAvailable &&
+			    Actions.ImbueRules.CanPlay(this, heroPowerCard))
 			{
 				if (heroPowerCard.ChooseOne)
 				{
@@ -567,22 +592,10 @@ namespace SabberStoneCore.Model.Entities
 				{
 					//	REQ_MINION_CAP
 					case CardType.LOCATION when BoardZone.IsFull:
-					case CardType.MINION when BoardZone.IsFull:
+					case CardType.MINION when BoardZone.IsFull && !MagneticTask.CanAttach((Minion)playable):
 						return;
-					case CardType.SPELL:
-					{
-						if (card.IsSecret)
-						{
-							if (SecretZone.IsFull) // REQ_SECRET_CAP
-								return;
-							if (SecretZone.HasSameCard(card)) // REQ_UNIQUE_SECRET, a reprint counts as the same Secret (#225)
-								return;
-						}
-
-						if (card.IsQuest && !Actions.QuestRules.CanInstall(this, card))
-							return;
-						break;
-					}
+					case CardType.SPELL when (chooseOnePlayable ?? playable) is Spell spell && !SecretZone.CanPlay(spell):
+						return;
 				}
 
 				{
@@ -602,13 +615,23 @@ namespace SabberStoneCore.Model.Entities
                                     allOptions.Add(PlayCardTask.Any(this, playable, location, playable is Spell ? -1 : i, subOption, skipPrePhase));
                         return;
                     }
-					Character[] targets = GetTargets(card);
-                    if (playable.ChooseOne && playable[GameTag.CHOOSE_BOTH] > 0)
-                        targets = playable.ValidPlayTargets.Cast<Character>().ToArray();
+                    bool chooseBoth = playable.ChooseOne && Actions.Generic.UsesChooseBoth(playable);
+                    Character[] targets = chooseBoth
+                        ? playable.ValidPlayTargets.Cast<Character>().ToArray()
+                        : GetTargets(card, playable.Card.Type);
                     if (targets != null && card.SourceTargetingPredicate != null)
                     {
                         var source = playable;
                         targets = targets.Where(t => card.SourceTargetingPredicate(source, t)).ToArray();
+                    }
+
+                    if (BoardZone.IsFull && playable is Minion magnetic)
+                    {
+                        if (targets != null && (targets.Length != 0 || card.MustHaveTargetToPlay)) return;
+                        for (int i = 0; i < BoardZone.SlotCount; i++)
+                            if (MagneticTask.HostAt(magnetic, i) != null)
+                                allOptions.Add(PlayCardTask.Any(this, magnetic, null, i, subOption, skipPrePhase));
+                        return;
                     }
 
 					// Card doesn't require any targets
@@ -624,7 +647,7 @@ namespace SabberStoneCore.Model.Entities
 					{
 						if (targets.Length == 0)
 						{
-							if (card.MustHaveTargetToPlay)
+							if (chooseBoth ? !playable.IsValidPlayTarget(null) : card.MustHaveTargetToPlay)
 								return;
 
 							if (playable is Minion || playable is BoardObject)
@@ -653,7 +676,7 @@ namespace SabberStoneCore.Model.Entities
 
 			// Returns null if targeting is not required
 			// Returns 0 Array if there is no available target
-			Character[] GetTargets(Card card)
+			Character[] GetTargets(Card card, CardType? parentType = null)
 			{
 				// Check it needs additional validation
 				if (!card.TargetingAvailabilityPredicate?.Invoke(this, card) ?? false)
@@ -730,16 +753,19 @@ namespace SabberStoneCore.Model.Entities
                         card.Type, card[GameTag.SPELL_SCHOOL], t)).ToArray();
 
                 // Filtering for target_if_available
+				var sourceType = parentType ?? card.Type;
+                bool blocksElusive = sourceType is CardType.SPELL or CardType.HERO_POWER;
+                bool Protected(Character target) => sourceType == CardType.HERO_POWER ? target.CantBeTargetedByHeroPowers : target.CantBeTargetedBySpells;
 				TargetingPredicate p = card.TargetingPredicate;
 				if (p != null)
 				{
-					if (card.Type == CardType.SPELL || card.Type == CardType.HERO_POWER)
+					if (blocksElusive)
 					{
 						Character[] buffer = new Character[targets.Length];
 						int i = 0;
 						for (int j = 0; j < targets.Length; ++j)
 						{
-							if (!p(targets[j]) || targets[j].CantBeTargetedBySpells) continue;
+							if (!p(targets[j]) || Protected(targets[j])) continue;
 							buffer[i] = targets[j];
 							i++;
 						}
@@ -775,13 +801,13 @@ namespace SabberStoneCore.Model.Entities
 						return buffer;
 					}
 				}
-				else if (card.Type == CardType.SPELL || card.Type == CardType.HERO_POWER)
+				else if (blocksElusive)
 				{
 					Character[] buffer = new Character[targets.Length];
 					int i = 0;
 					for (int j = 0; j < targets.Length; ++j)
 					{
-						if (targets[j].CantBeTargetedBySpells) continue;
+						if (Protected(targets[j])) continue;
 						buffer[i] = targets[j];
 						i++;
 					}
@@ -820,6 +846,7 @@ namespace SabberStoneCore.Model.Entities
 				if (attackTargets != null) return;
 
 				Minion[] eMinions = GetEnemyMinions();
+                if (Actions.CoopRules.IsCoop(Game)) eMinions = eMinions.Where(Actions.CoopRules.IsBossSide).ToArray();
                 bool ignoreTaunt = Actions.CombatRules.IgnoresTaunt(Hero);
 				//var taunts = new Minion[eMinions.Length];
 				Minion[] taunts = null;
@@ -839,12 +866,23 @@ namespace SabberStoneCore.Model.Entities
 					Array.Copy(taunts, targets, tCount);
 					attackTargets = targets;
 					isOpHeroValidAttackTarget = false;  // some brawls allow taunt heros and this should be fixed
+					CoopTargets();
 					return;
 				}
 				attackTargets = eMinions;
 
 				isOpHeroValidAttackTarget =
-					!Opponent.Hero.IsImmune && !Opponent.Hero.HasStealth;
+					!Opponent.Hero.IsImmune && !Opponent.Hero.HasStealth && !Actions.BossRules.AvoidsEnemyHero(this);
+				CoopTargets();
+			}
+
+			// Co-op boss games: the other side is the teammate's, only boss-side characters (the boss, an Explosive Rune) may be
+			// attacked, whatever the Taunts and Immunes there (Actions.CoopRules.AttackTargets, for Character.ValidAttackTargets).
+			void CoopTargets()
+			{
+				if (!Actions.CoopRules.IsCoop(Game)) return;
+				attackTargets = attackTargets.Where(Actions.CoopRules.IsBossSide).ToArray();
+				isOpHeroValidAttackTarget = false;
 			}
 
 			Minion[] GetEnemyMinions()
@@ -1328,7 +1366,7 @@ namespace SabberStoneCore.Model.Entities
 		/// </summary>
 		public bool ChooseBoth
 		{
-			get => ControllerAuraEffects[GameTag.CHOOSE_BOTH] == 1;
+			get => this[GameTag.CHOOSE_BOTH] > 0;
 			set => ControllerAuraEffects[GameTag.CHOOSE_BOTH] = value ? 1 : 0;
 		}
 

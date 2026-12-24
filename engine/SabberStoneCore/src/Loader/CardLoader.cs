@@ -31,7 +31,25 @@ namespace SabberStoneCore.Loader
 		{
 			// Get definitions from the embedded per-meta card file
 			var cards = CardFacts.Embedded.Cards.Select(e => Build(e, overlay: false)).ToArray();
-            return ClientOverlay.AddTo(cards, ClientOverlay.Data);
+            var embedded = ClientOverlay.AddTo(cards, ClientOverlay.Data);
+            // The release facts predate these art IDs. The alternate tokens use the original body's definition.
+            var magmawBody = CardFacts.Embedded.Cards.FirstOrDefault(e => e.Id == "CATA_550t")
+                ?? ClientOverlay.Data.Cards.Single(d => d.CardId == "CATA_550t").Entity;
+            var embeddedIds = new HashSet<string>(embedded.Select(c => c.Id), StringComparer.Ordinal);
+            var magmawArt = Enumerable.Range(2, 5).Where(i => !embeddedIds.Contains("CATA_550t" + i))
+                .Select(i => Build(new CardFacts.Entity {
+                    Id = "CATA_550t" + i, AssetId = 127987 + i, Tags = magmawBody.Tags,
+                    Requirements = magmawBody.Requirements, Entourage = magmawBody.Entourage,
+                    ReferencedTags = magmawBody.ReferencedTags
+                }, overlay: true));
+            embedded = embedded.Concat(magmawArt).ToArray();
+            var classic = ClassicMatchCatalog.Load();
+            if (classic.Length == 0) return embedded;
+            var known = embedded.ToDictionary(c => c.Id, StringComparer.Ordinal);
+            foreach (var row in classic)
+                if (known.TryGetValue(row.Id, out var existing) && existing.AssetId != row.AssetId)
+                    throw new System.IO.InvalidDataException("Classic DBF identity mismatch: " + row.Id);
+            return embedded.Concat(classic.Where(c => !known.ContainsKey(c.Id))).ToArray();
         }
 
 		// Private tools and tests still build cards from the XML; the engine itself does not.
@@ -93,6 +111,8 @@ namespace SabberStoneCore.Loader
 			//if (!dbfCards.ContainsKey(card.Id))
 			//    continue;
 			var tags = entity.Tags.ToList();
+            // #698: The pinned 37.0 export retains Hellraiser's old Taunt after the card text lost it.
+            if (entity.Id == "JAIL_734") tags.RemoveAll(t => t.GameTag == GameTag.TAUNT);
             if (overlay && tags.Any(t => t.GameTag == GameTag.CARDTYPE && (int)t.TagValue == (int)CardType.WEAPON)
                 && !tags.Any(t => t.GameTag == GameTag.DURABILITY))
                 tags.Add(new Tag(GameTag.DURABILITY, (TagValue)(int)tags.FirstOrDefault(t => t.GameTag == GameTag.HEALTH).TagValue));

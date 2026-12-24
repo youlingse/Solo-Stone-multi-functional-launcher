@@ -2,13 +2,14 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using SabberStoneCore.Enums;
+using SabberStoneCore.Identity;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
 
 namespace SabberStoneCore.Actions
 {
-    public enum DiscoverEntitySource { Deck, EnemyDeckMinions, EnemyHand, EnemyHandGuess, EnemyDeck }
-    public enum DiscoverEntityAction { Select, Draw, PutOnTop }
+    public enum DiscoverEntitySource { Deck, EnemyDeckMinions, EnemyHand, EnemyHandGuess, EnemyDeck, DeckMinions, DeckSpells }
+    public enum DiscoverEntityAction { Select, Draw, PutOnTop, CopyToHand, CopyToCast }
     public enum RejectedOfferAction { Keep, Bottom, Destroy }
 
     /// <summary>Private display actors bind a saved choice to originals without revealing their identities.</summary>
@@ -70,12 +71,30 @@ namespace SabberStoneCore.Actions
             AutoPlayRules.ReserveDiscoverCharge(c, source.Id);
         }
 
+        private static readonly Dictionary<Card, Action<Controller, IEntity, IPlayable, IPlayable>> CopyListeners =
+            new Dictionary<Card, Action<Controller, IEntity, IPlayable, IPlayable>>(CardIdentity.Comparer);
+
+        internal static void RegisterCopyListener(Card card, Action<Controller, IEntity, IPlayable, IPlayable> listener)
+            => CopyListeners[card] = listener;
+
+        private static readonly HashSet<Card> CompletionListeners = new HashSet<Card>(CardIdentity.Comparer);
+        internal static void RegisterCompletionListener(Card card) => CompletionListeners.Add(card);
+
         internal static void Completed(Controller c, IPlayable chosen)
         {
             AutoPlayRules.AdvanceDiscoverQuest(c);
+            NotifyCompletionListeners(c, chosen);
+        }
+
+        private static void NotifyCompletionListeners(Controller c, IPlayable chosen)
+        {
             if (chosen[BoundEntity] != 0) chosen = c.Game.IdEntityDic[chosen[BoundEntity]];
-            foreach (var vault in c.BoardZone.Where(m => m.Card.Id == "TLC_483" && !m.IsSilenced && !m.IsDormant).OrderBy(m => m.OrderOfPlay).ToArray())
-                vault.Power.PowerTask.Process(c.Game, c, vault, chosen);
+            foreach (var listener in c.BoardZone.Interactable.Where(m => CompletionListeners.Contains(m.Card)
+                && !m.IsSilenced && !m.IsDormant).OrderBy(m => m.OrderOfPlay).ToArray())
+                listener.Power.PowerTask.Process(c.Game, c, listener, chosen);
+            foreach (var listener in c.AppliedEnchantments?.Where(e => CompletionListeners.Contains(e.Card)).ToArray()
+                ?? Array.Empty<Enchantment>())
+                listener.Power.PowerTask.Process(c.Game, c, listener, chosen);
         }
 
         private static bool IsMap(Enchantment e) => e.Card.Id == "TLC_515e" || e.Card.Id == "TLC_464e";
@@ -128,10 +147,10 @@ namespace SabberStoneCore.Actions
             var play = c.Game.HistoryFacts.Query.LatestPlay(played.Id);
             if (play == null) return;
             CardSets.Client.Sets.TimelooperToki.Played(c, played, play);
-            foreach (var watch in Maps(c).Where(w => w[WatchedEntity] == played.Id && w[Pending] == 1)) {
-                if (watch.Card.Id == "TLC_464e" && c.Game.IdEntityDic[played.Id] is Minion m && m.IsDormant) watch.Remove();
-                else watch[Pending] = 2;
-            }
+            foreach (var watch in Maps(c).Where(w => w[WatchedEntity] == played.Id && w[Pending] == 1))
+                // A minion that enters play Dormant (e.g. Imprisoned Vilefiend) still counts as played: the
+                // bonus pick must trigger even though retail mirrors its own bug here (#474).
+                watch[Pending] = 2;
             DrainMaps(c);
         }
 
@@ -189,14 +208,21 @@ namespace SabberStoneCore.Actions
                     ?? Array.Empty<Enchantment>()) watch.Remove();
         }
 
+        private static bool IsDeck(DiscoverEntitySource source) => source is DiscoverEntitySource.Deck or DiscoverEntitySource.DeckSpells or
+            DiscoverEntitySource.DeckMinions or DiscoverEntitySource.EnemyDeckMinions or DiscoverEntitySource.EnemyDeck;
+
         internal static IPlayable[] Sample(Controller chooser, DiscoverEntitySource source, int count)
         {
-            var cards = (source == DiscoverEntitySource.Deck ? chooser.DeckZone.AsEnumerable() :
-                source == DiscoverEntitySource.EnemyDeckMinions ? chooser.Opponent.DeckZone.Where(p => p is Minion) :
-                source == DiscoverEntitySource.EnemyDeck ? chooser.Opponent.DeckZone.AsEnumerable() :
-                chooser.Opponent.HandZone.AsEnumerable()).ToList();
-            bool distinct = source == DiscoverEntitySource.Deck || source == DiscoverEntitySource.EnemyDeckMinions || source == DiscoverEntitySource.EnemyDeck;
-            if (!distinct) return Take(cards, count, chooser.Game).ToArray();
+            IEnumerable<IPlayable> pool = source switch {
+                DiscoverEntitySource.Deck => chooser.DeckZone,
+                DiscoverEntitySource.DeckSpells => chooser.DeckZone.OfType<Spell>(),
+                DiscoverEntitySource.DeckMinions => chooser.DeckZone.Where(p => p is Minion),
+                DiscoverEntitySource.EnemyDeckMinions => chooser.Opponent.DeckZone.Where(p => p is Minion),
+                DiscoverEntitySource.EnemyDeck => chooser.Opponent.DeckZone,
+                _ => chooser.Opponent.HandZone
+            };
+            var cards = pool.ToList();
+            if (!IsDeck(source)) return Take(cards, count, chooser.Game).ToArray();
             var groups = cards.GroupBy(p => p.Card.Identity).Select(g => g.ToList()).ToList();
             return Take(groups, count, chooser.Game).Select(g => g.Count == 1 ? g[0] : g[chooser.Game.Random.Next(g.Count)]).ToArray();
         }
@@ -237,7 +263,7 @@ namespace SabberStoneCore.Actions
                         d.DbfId == (recipeDbfId ?? source.Card.AssetId) && d.Pools.Any(p => p.Filter == fallback.Value)))
                         throw new InvalidOperationException("Guess fallback requires a declared offline pool.");
                     var names = new HashSet<string>(candidates.Select(p => p.Card.Name).Concat(handNames), StringComparer.Ordinal);
-                    var fallbackCards = OfflineCardPools.Candidates(game, chooser.HeroClass, fallback.Value, source.Card.AssetId, sourceClassMask: OfflineCardPools.PrintedClassMask(source.Card))
+                    var fallbackCards = OfflineCardPools.Candidates(game, chooser.HeroClass, fallback.Value, source.Card.AssetId, sourceClassMask: OfflineCardPools.PrintedClassMask(source.Card), controller: chooser)
                         .Where(c => !names.Contains(c.Name)).GroupBy(c => c.Name, StringComparer.Ordinal).Select(g => g.First()).ToList();
                     foreach (var card in Take(fallbackCards, count - candidates.Count, game)) candidates.Add((card, 0, false, null));
                 }
@@ -247,7 +273,7 @@ namespace SabberStoneCore.Actions
             if (candidates.Count == 0) return false;
             var offers = candidates.Select(p => Proxy(chooser, source, p.Card, p.Bound, p.Correct, p.Display)).ToList();
             Generic.CreateChoice(chooser, source, ChoiceType.GENERAL, ChoiceAction.STACK, offers.Select(p => p.Id).ToList());
-            if (origin == DiscoverEntitySource.Deck || origin == DiscoverEntitySource.EnemyDeckMinions || origin == DiscoverEntitySource.EnemyDeck)
+            if (IsDeck(origin))
                 game.Facts.MarkDiscover(chooser.Choice);
             return true;
         }
@@ -286,14 +312,18 @@ namespace SabberStoneCore.Actions
                 || proxy.Zone != chooser.SetasideZone) return false;
             if (origin == DiscoverEntitySource.EnemyHandGuess) return true;
             if (!chooser.Game.IdEntityDic.TryGetValue(proxy[BoundEntity], out var real)) return false;
-            return origin == DiscoverEntitySource.Deck ? real.Zone == chooser.DeckZone :
-                origin == DiscoverEntitySource.EnemyDeck ? real.Zone == chooser.Opponent.DeckZone :
-                origin == DiscoverEntitySource.EnemyDeckMinions ? real.Zone == chooser.Opponent.DeckZone && real is Minion :
-                real.Zone == chooser.Opponent.HandZone;
+            return origin switch {
+                DiscoverEntitySource.Deck => real.Zone == chooser.DeckZone,
+                DiscoverEntitySource.DeckSpells => real.Zone == chooser.DeckZone && real is Spell,
+                DiscoverEntitySource.DeckMinions => real.Zone == chooser.DeckZone && real is Minion,
+                DiscoverEntitySource.EnemyDeckMinions => real.Zone == chooser.Opponent.DeckZone && real is Minion,
+                DiscoverEntitySource.EnemyDeck => real.Zone == chooser.Opponent.DeckZone,
+                _ => real.Zone == chooser.Opponent.HandZone
+            };
         }
 
         internal static int Resolve(Controller chooser, IEntity source, Choice choice, int selected,
-            DiscoverEntitySource origin, DiscoverEntityAction action, RejectedOfferAction rejected, string discount)
+            DiscoverEntitySource origin, DiscoverEntityAction action, RejectedOfferAction rejected, string discount, bool completedDiscover)
         {
             var game = chooser.Game;
             if (origin == DiscoverEntitySource.EnemyHandGuess) return selected;
@@ -301,6 +331,7 @@ namespace SabberStoneCore.Actions
             var deck = origin == DiscoverEntitySource.EnemyDeckMinions || origin == DiscoverEntitySource.EnemyDeck ? chooser.Opponent.DeckZone : chooser.DeckZone;
             var others = choice.Choices.Where(id => id != selected).Select(id => game.IdEntityDic[game.IdEntityDic[id][BoundEntity]])
                 .Where(p => p.Zone == deck).ToList();
+            IPlayable delivered = real;
             if (action == DiscoverEntityAction.Draw)
             {
                 // Apply draw discounts before hand-state processing can retire the chosen entity.
@@ -308,8 +339,21 @@ namespace SabberStoneCore.Actions
                 Generic.Draw(chooser, real);
                 if (discount != null && real.Zone == chooser.HandZone)
                     Generic.AddEnchantmentBlock(game, Cards.FromId(discount), (IPlayable)source, real);
+                if (completedDiscover) NotifyCompletionListeners(chooser, delivered);
             }
             else if (action == DiscoverEntityAction.PutOnTop) deck.PutOnTop(real);
+            else if (action == DiscoverEntityAction.CopyToHand)
+            {
+                using (chooser.HandZone.DeferCardStateEntry())
+                {
+                    delivered = Generic.Copy(chooser, source, real, Zone.HAND);
+                    if (completedDiscover) NotifyCompletionListeners(chooser, delivered);
+                }
+                if (delivered.Zone == chooser.HandZone && CopyListeners.TryGetValue(source.Card, out var onCopy))
+                    onCopy(chooser, source, real, delivered);
+            }
+            else if (action == DiscoverEntityAction.CopyToCast)
+                delivered = Generic.Copy(chooser, source, real, Zone.INVALID);
             if (rejected == RejectedOfferAction.Bottom)
             {
                 if (others.Count > 1) others.Shuffle(game.Random);
@@ -320,8 +364,10 @@ namespace SabberStoneCore.Actions
                 {
                     if (!DrawReplacementRules.DestroyOffboard(other)) other.Controller.GraveyardZone.Add(deck.Remove(other));
                 }
-            RetainMap(source, choice, selected, real);
-            return real.Id;
+            RetainMap(source, choice, selected, delivered);
+            if (completedDiscover && action != DiscoverEntityAction.Draw && action != DiscoverEntityAction.CopyToHand)
+                NotifyCompletionListeners(chooser, delivered);
+            return delivered.Id;
         }
     }
 }

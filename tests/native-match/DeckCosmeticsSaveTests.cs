@@ -22,7 +22,7 @@ internal static class DeckCosmeticsSaveTests
         foreach (var group in ids.GroupBy(id => id))
         {
             var slot = new CollectionDeckSlot { CardID = group.Key };
-            slot.SetCount(group.Count(), TAG_PREMIUM.NORMAL);
+            slot.SetSlotCount(group.Count(), TAG_PREMIUM.NORMAL);
             deck.GetSlots().Add(slot);
         }
         deck.SetRuneOrder(NativeDeckRunes.Order(saved.Hero, ids));
@@ -30,7 +30,7 @@ internal static class DeckCosmeticsSaveTests
     }
 
     // Mirrors native CollectionManager.AddDeck: the working and base decks are built from the created header.
-    private static CollectionDeck FromHeader(NetCache.DeckHeader header) => new CollectionDeck {
+    internal static CollectionDeck FromHeader(NetCache.DeckHeader header) => new CollectionDeck {
         ID = header.ID, Type = header.Type, Name = header.Name, HeroCardID = header.Hero, HeroOverridden = header.HeroOverridden,
         CosmeticCoinID = header.CosmeticCoin, RandomCoinUseFavorite = header.RandomCoinUseFavorite, CardBackID = header.CardBack,
         SeasonId = header.SeasonId, BrawlLibraryItemId = header.BrawlLibraryItemId, NeedsName = header.NeedsName,
@@ -58,7 +58,7 @@ internal static class DeckCosmeticsSaveTests
             {
                 var slot = working.GetSlots().FirstOrDefault(row => row.CardID == card);
                 if (slot == null) { slot = new CollectionDeckSlot { CardID = card }; working.GetSlots().Add(slot); }
-                slot.SetCount(slot.GetCount(TAG_PREMIUM.NORMAL) + 1, TAG_PREMIUM.NORMAL);
+                slot.SetSlotCount(slot.SlotCount(TAG_PREMIUM.NORMAL) + 1, TAG_PREMIUM.NORMAL);
             }
             working.SetRuneOrder(NativeDeckRunes.Order("HERO_08", mage));
             prior.SetRuneOrder(NativeDeckRunes.Order("HERO_08", Array.Empty<string>()));

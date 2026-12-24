@@ -47,8 +47,15 @@ Check(LocalCardCatalog.Current.Count == 252
 Check(LocalCardCatalog.LegacyGeneratedPublicIds.SequenceEqual(new[] {
     "CS2_tk1", "CS2_mirror", "CS2_101t", "EX1_110t", "skele21"
 }), "legacy generated audit closure is exact");
-object Call(string name, params object[] args) => (type!.GetMethod(name, BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic)
-    ?? throw new MissingMethodException(type.FullName, name)).Invoke(null, args)!;
+object Call(string name, params object[] args)
+{
+    var method = type!.GetMethod(name, BindingFlags.Static|BindingFlags.Public|BindingFlags.NonPublic)
+        ?? throw new MissingMethodException(type.FullName, name);
+    var parameters = method.GetParameters();
+    if (args.Length < parameters.Length && parameters.Skip(args.Length).All(p => p.IsOptional))
+        args = args.Concat(parameters.Skip(args.Length).Select(p => p.DefaultValue)).ToArray();
+    return method.Invoke(null, args)!;
+}
 void Reject(string name, params object[] args) { try { Call(name,args); throw new Exception("accepted invalid " + name); } catch(TargetInvocationException e) { Check(e.InnerException is ArgumentException || e.InnerException is InvalidOperationException,"reject invalid " + name); } }
 Check((long)Call("DeckId","custom") == 910000001L,"custom ID resolves stable reserved native ID");
 Check((long)Call("DeckId","paladin-control") == 910000009L,"last loaner ID resolves stable reserved native ID");
@@ -114,7 +121,7 @@ int loanerCount = NativeUIProjection.ProjectedLoanerKeys(0).Count;
 Check(loanerCount == 11 && NativeUIProjection.ProjectedLoanerKeys(0, "default").Count == 26,
     "release projects eleven Core starter loaners; explicit harness selector enables tests");
 int creationCap = NativeUIProjection.MaximumPersonalDecks;
-Check(creationCap == LocalProfile.MaximumCustomDecks && creationCap + NativeUIProjection.PlayerLoanerCapacity == NativeUIProjection.NativeDeckLimit
+Check(creationCap == LocalProfile.MaximumCustomDecks && creationCap + NativeUIProjection.PlayerLoanerCapacity + LocalDecks.ClassicStarters.Count == NativeUIProjection.NativeDeckLimit
     && loanerCount <= NativeUIProjection.PlayerLoanerCapacity
     && (bool)Call("CanCreateDraft",true,true,true,true,creationCap - 1,L(creationCap - 1))
     && !(bool)Call("CanCreateDraft",true,true,true,true,creationCap,L(creationCap)), "test loaners never reduce the personal creation slots");
@@ -139,8 +146,8 @@ Check(Enumerable.Range(0, cap + 2).All(p => L(p) == loanerCount)
     && !NativeUIProjection.CanAddPersonalDeck(cap, loanerCount)
     && NativeUIProjection.PersonalDeckBlocker(cap, loanerCount) == LocalProfile.PersonalDeckLimitMessage
     && cap + loanerCount <= NativeUIProjection.NativeDeckLimit
-    && !NativeUIProjection.CanAddPersonalDeck(cap - 1, NativeUIProjection.PlayerLoanerCapacity + 1)
-    && NativeUIProjection.PersonalDeckBlocker(cap - 1, NativeUIProjection.PlayerLoanerCapacity + 1) == NativeUIProjection.TrayFullMessage,
+    && !NativeUIProjection.CanAddPersonalDeck(cap - 1, NativeUIProjection.NativeDeckLimit - cap + 1)
+    && NativeUIProjection.PersonalDeckBlocker(cap - 1, NativeUIProjection.NativeDeckLimit - cap + 1) == NativeUIProjection.TrayFullMessage,
     "all loaners at every personal count; session adds stop only at the personal cap (tray ceiling is defence in depth)");
 // #57 review: New Deck needs the native slot gate AND room under the personal cap. With hidden starters (or a test-loaner
 // tray) the 111-slot native gate still has room at 100 personal decks; the personal gate must hide New Deck there.
@@ -739,12 +746,44 @@ Check(!(bool)Call("AllowedCache","NetCacheQuests"),"unknown cache rejected");
 Check((bool)Call("AllowedPreference","COLLECTION_MANAGER"),"collection preference accepted");
 Check(!(bool)Call("AllowedPreference","QUESTS"),"unknown preference rejected");
 Check((bool)Call("AllowedPreference","GAME_MODE_SCENE"),"Modes screen preference accepted");
+Check(NativeUIProjection.InitialPlayDeck(910000010L, true, true) == 0
+    && NativeUIProjection.InitialPlayDeck(910000010L, false, true) == 910000010L
+    && NativeUIProjection.InitialPlayDeck(910000010L, true, false) == 910000010L
+    && NativeUIProjection.InitialPlayDeck(900000215L, false, false) == 900000215L,
+    "only a Play reload with Classic loaners defers owned selection to the loaner page");
+var loanerSlots = new[] {
+    new KeyValuePair<int, long>(NativeUIProjection.FirstStarterTemplateId, 900000215L),
+    new KeyValuePair<int, long>(NativeUIProjection.FirstStarterTemplateId + 11, 900000251L),
+    new KeyValuePair<int, long>(999, 900000299L)
+};
+Check(NativeUIProjection.RememberedLoanerTemplateId(900000215L, loanerSlots) == NativeUIProjection.FirstStarterTemplateId
+    && NativeUIProjection.RememberedLoanerTemplateId(900000251L, loanerSlots) == NativeUIProjection.FirstStarterTemplateId + 11
+    && NativeUIProjection.RememberedLoanerTemplateId(910000010L, loanerSlots) == 0
+    && NativeUIProjection.RememberedLoanerTemplateId(0L, loanerSlots) == 0
+    && NativeUIProjection.RememberedLoanerTemplateId(900000299L, loanerSlots) == 0,
+    "remembered starter deck IDs resolve only to projected starter template IDs");
+const string returning = "RETURNING_PLAYER_EXPERIENCE";
+const string seenLoaners = "HAS_SEEN_LOANER_DECKS_ON_FIRST_LOGIN_TRIAL_START";
+const string lastLoaner = "LAST_LOANER_DECK_SELECTED_TEMPLATE_ID";
+Check(NativeUIProjection.AllowedPreference(returning)
+    && NativeUIProjection.AllowedPreferenceSave(returning, seenLoaners, new long[] { 1 })
+    && NativeUIProjection.AllowedPreferenceSave(returning, lastLoaner, new long[] { 0 })
+    && NativeUIProjection.AllowedPreferenceSave(returning, lastLoaner, new long[] { NativeUIProjection.FirstStarterTemplateId }),
+    "Play can suppress first-login selection reset and cache or clear a selected template");
+Check(!NativeUIProjection.AllowedPreferenceSave(returning, seenLoaners, new long[] { 0 })
+    && !NativeUIProjection.AllowedPreferenceSave(returning, lastLoaner, new long[] { -1 })
+    && !NativeUIProjection.AllowedPreferenceSave(returning, lastLoaner, new long[] { 1, 2 })
+    && !NativeUIProjection.AllowedPreferenceSave(returning, lastLoaner, null)
+    && !NativeUIProjection.AllowedPreferenceSave(returning, "OTHER", new long[] { 1 }),
+    "other returning-player preference writes stay denied");
 Check(NativeUIProjection.AllowedPreferenceSave("GAME_MODE_SCENE", "GAME_MODE_SCENE_LAST_SELECTED_GAME_MODE", new long[] { 6 }), "Modes screen remembers its selected entry");
 Check(!NativeUIProjection.AllowedPreferenceSave("GAME_MODE_SCENE", "GAME_MODE_SCENE_UNKNOWN", new long[] { 1 }), "other Modes screen subkeys stay denied");
 Check(NativeUIProjection.AllowedPreferenceSave("PLAYER_FLAGS", "PLAYER_FLAGS_LAST_SEEN_ARENA_SEASON", new long[] { 1 }), "local Arena season preference accepted");
 Check(NativeUIProjection.AllowedPreferenceSave("PLAYER_FLAGS", "PLAYER_FLAGS_SHOULD_START_UNDERGROUND_ARENA", new long[] { 0 }), "normal Arena mode preference accepted");
 Check(!NativeUIProjection.AllowedPreferenceSave("PLAYER_FLAGS", "PLAYER_FLAGS_SHOULD_START_UNDERGROUND_ARENA", new long[] { 1 }), "Underground preference cannot enable another mode");
 Check(!NativeUIProjection.AllowedPreferenceSave("PLAYER_FLAGS", "PLAYER_FLAGS_HAS_UNLOCKED_ARENA", new long[] { 1 }), "bootstrap unlock is not a user preference write");
+Check(!NativeUIProjection.AllowedPreferenceSave("PLAYER_FLAGS", "PLAYER_FLAGS_WINS_TOWARDS_UNLOCKING_UNDERGROUND_ARENA", new long[] { 6 }),
+    "obsolete Underground unlock progress writes stay denied");
 Check(type!.GetMethod("ResolvePublisher", BindingFlags.Static|BindingFlags.NonPublic) != null, "publisher resolver is implemented");
 Check(((MethodInfo)Call("ResolvePublisher",typeof(Publisher))).Name == "OnNetCacheObjReceived", "exact generic publisher resolved");
 try { Call("ResolvePublisher",typeof(NoPublisher)); throw new Exception("missing publisher accepted"); }
@@ -792,45 +831,45 @@ Definition(true,true,true,"EX1_366",45,true,5); // Sword of Justice durability u
 Definition(true,true,true,"CS2_088",45,true,6); // Guardian of Kings original health.
 Definition(true,true,true,"CS1_112",48,true,5); // Holy Nova original mana.
 Definition(true,true,true,"CS2_093",48,true,4); // Consecration original mana.
-Definition(true,true,true,"EX1_005",48,true,5); // Leeroy pinned engine mana.
+Definition(true,true,true,"EX1_005",48,true,4); // Big Game Hunter current Wild mana (#728).
 Definition(true,true,true,"EX1_362",47,true,2); // Argent Protector pinned engine attack.
-Definition(true,true,true,"EX1_007",45,true,3); // Acolyte of Pain pinned engine health.
+Definition(true,true,true,"EX1_007",45,true,4); // Acolyte of Pain's Wild buff.
 Definition(true,true,true,"EX1_398t",47,true,2); // Generated Battle Axe attack.
 Definition(true,true,true,"EX1_398t",45,true,2); // Generated Battle Axe durability.
 
 var directDifferences = new (string Id, SabberStoneCore.Enums.GameTag Tag, int Expected)[] {
     ("CS2_088", SabberStoneCore.Enums.GameTag.TAUNT, 0),
-    ("CS2_221", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("CS2_231", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
+    ("CS2_221", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
+    ("CS2_231", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
     ("CS2_235", SabberStoneCore.Enums.GameTag.RARITY, 2),
     ("CS2_236", SabberStoneCore.Enums.GameTag.RARITY, 2),
     ("DREAM_01", SabberStoneCore.Enums.GameTag.CANT_BE_TARGETED_BY_SPELLS, 1),
     ("DREAM_01", SabberStoneCore.Enums.GameTag.CANT_BE_TARGETED_BY_HERO_POWERS, 1),
     ("DS1_055", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_001", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_002", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_012", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_016", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
+    ("EX1_001", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.DRAENEI),
+    ("EX1_002", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
+    ("EX1_012", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
+    ("EX1_016", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
     ("EX1_025t", SabberStoneCore.Enums.GameTag.RARITY, 1),
     ("EX1_045", SabberStoneCore.Enums.GameTag.CANT_ATTACK, 1),
-    ("EX1_059", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
+    ("EX1_059", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
     ("EX1_084", SabberStoneCore.Enums.GameTag.AURA, 1),
     ("EX1_089", SabberStoneCore.Enums.GameTag.CHARGE, 0),
-    ("EX1_093", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_097", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
+    ("EX1_093", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.DRAENEI),
+    ("EX1_097", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
     ("EX1_110", SabberStoneCore.Enums.GameTag.TAUNT, 0),
     ("EX1_130a", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
     ("EX1_298", SabberStoneCore.Enums.GameTag.CANT_ATTACK, 1),
-    ("EX1_350", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_382", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_405", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
+    ("EX1_350", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.DRAENEI),
+    ("EX1_382", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.DRAENEI),
+    ("EX1_405", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.DRAENEI),
     ("EX1_563", SabberStoneCore.Enums.GameTag.SPELLPOWER, 5),
-    ("EX1_591", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("EX1_595", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
-    ("NEW1_020", SabberStoneCore.Enums.GameTag.CARDRACE, 0),
+    ("EX1_591", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.DRAENEI),
+    ("EX1_595", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
+    ("NEW1_020", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD),
     ("NEW1_023", SabberStoneCore.Enums.GameTag.CANT_BE_TARGETED_BY_SPELLS, 1),
     ("NEW1_023", SabberStoneCore.Enums.GameTag.CANT_BE_TARGETED_BY_HERO_POWERS, 1),
-    ("tt_004", SabberStoneCore.Enums.GameTag.CARDRACE, 0)
+    ("tt_004", SabberStoneCore.Enums.GameTag.CARDRACE, (int)SabberStoneCore.Enums.Race.UNDEAD)
 };
 foreach (var difference in directDifferences)
 {
@@ -1026,24 +1065,24 @@ Check((string)Call("PackTypeForBooster", 975) == "EMERALD_DREAM"
     "release fixtures include active EDR/JAIL and exclude inactive BE");
 var mixedPacks = allPackTypes.Select((packType, index) => (packType, index + 2)).Reverse().ToArray();
 var mixedStacks = PackStacks(mixedPacks);
-Check(mixedStacks.Select(stack => stack.boosterId).SequenceEqual(allPackTypes.Select(FairPackRules.NativeBoosterId))
-    && mixedStacks.Select(stack => stack.count).SequenceEqual(Enumerable.Range(2, allPackTypes.Length)),
+var expectedStacks = mixedPacks.Reverse().Select(pack => (FairPackRules.NativeBoosterId(pack.packType), pack.Item2));
+Check(mixedStacks.SequenceEqual(expectedStacks),
     "mixed inventory projects one real booster per type in Legacy then active pack order");
-Check(mixedStacks[0].boosterId == 1 && mixedStacks[1].boosterId == 713
+Check(mixedStacks[0].boosterId == 23 && mixedStacks[1].boosterId == 713
     && mixedStacks.Select(stack => stack.boosterId).Distinct().Count() == mixedStacks.Count,
     "Legacy and Standard use pinned distinct native booster IDs");
 var pendingPacks = new[] { (FairPackRules.Standard, 3), (FairPackRules.Legacy, 2) };
-Check(PackStacks(pendingPacks, FairPackRules.Standard, 1).SequenceEqual(new[] { (1, 2), (713, 4) }),
+Check(PackStacks(pendingPacks, FairPackRules.Standard, 1).SequenceEqual(new[] { (23, 2), (713, 4) }),
     "pending Standard receipt adds one only to Standard stack");
-Check(PackStacks(pendingPacks, FairPackRules.Legacy, 1).SequenceEqual(new[] { (1, 3), (713, 3) }),
+Check(PackStacks(pendingPacks, FairPackRules.Legacy, 1).SequenceEqual(new[] { (23, 3), (713, 3) }),
     "pending Legacy receipt adds one only to Legacy stack");
-Check(PackStacks(pendingPacks, FairPackRules.Standard, 1, true).SequenceEqual(new[] { (1, 2), (713, 3) }),
+Check(PackStacks(pendingPacks, FairPackRules.Standard, 1, true).SequenceEqual(new[] { (23, 2), (713, 3) }),
     "running receipt does not add another pack to any stack");
-Check(PackStacks(pendingPacks, FairPackRules.Standard, 40).SequenceEqual(new[] { (1, 2), (713, 43) }),
+Check(PackStacks(pendingPacks, FairPackRules.Standard, 40).SequenceEqual(new[] { (23, 2), (713, 43) }),
     "pending batch adds every pack only to its own stack");
-Check(PackStacks(pendingPacks, FairPackRules.Standard, 40, true).SequenceEqual(new[] { (1, 2), (713, 3) }),
+Check(PackStacks(pendingPacks, FairPackRules.Standard, 40, true).SequenceEqual(new[] { (23, 2), (713, 3) }),
     "running batch does not add packs to any stack");
-Check(PackStacks(pendingPacks, FairPackRules.Standard).SequenceEqual(new[] { (1, 2), (713, 3) }),
+Check(PackStacks(pendingPacks, FairPackRules.Standard).SequenceEqual(new[] { (23, 2), (713, 3) }),
     "stale pending type without pending receipt adds nothing");
 Check(PackStacks(new[] { (FairPackRules.Standard, 0), (FairPackRules.Legacy, 0) }).Count == 0,
     "zero-count inventory omits empty stacks");
@@ -1422,12 +1461,17 @@ try
             "HAS_SEEN_MULLIGAN", "HAS_SEEN_THE_COIN", "HAS_SEEN_STEALTH_TAUNTER"
         })
         {
-            Check(NativeUIProjection.TryGetOnboardingOption(true, option, out bool seen) && seen,
+            Check(NativeUIProjection.TryGetOnboardingOption(true, false, option, out bool seen) && seen,
                 option + " reads seen in " + (casual ? "Casual" : "Ranked"));
-            Check(!NativeUIProjection.TryGetOnboardingOption(false, option, out _), option + " preserves non-isolated reads");
+            Check(!NativeUIProjection.TryGetOnboardingOption(false, false, option, out _), option + " preserves non-isolated reads");
         }
-        Check(NativeUIProjection.TryGetOnboardingOption(true, "IN_RANKED_PLAY_MODE", out bool ranked) && ranked == !casual
-            && !NativeUIProjection.TryGetOnboardingOption(false, "IN_RANKED_PLAY_MODE", out _),
+        // #272: "Drag a card away" follows the save's own seen flag (it teaches once per save, then stays gone).
+        Check(NativeUIProjection.TryGetOnboardingOption(true, false, "HAS_REMOVED_CARD_FROM_DECK", out bool removeUnseen)
+            && !removeUnseen && NativeUIProjection.TryGetOnboardingOption(true, true, "HAS_REMOVED_CARD_FROM_DECK", out bool removeSeen)
+            && removeSeen && !NativeUIProjection.TryGetOnboardingOption(false, true, "HAS_REMOVED_CARD_FROM_DECK", out _),
+            "remove-card tip reads the save's seen flag only in isolated launches, in " + (casual ? "Casual" : "Ranked"));
+        Check(NativeUIProjection.TryGetOnboardingOption(true, false, "IN_RANKED_PLAY_MODE", out bool ranked) && ranked == !casual
+            && !NativeUIProjection.TryGetOnboardingOption(false, false, "IN_RANKED_PLAY_MODE", out _),
             "ranked option follows mode only in isolated launches");
     }
 }
@@ -1440,8 +1484,10 @@ Check(NativeUIProjection.FormatPickerMode(new[] { "WILD_BUTTON_CLICKED" }, new[]
     && NativeUIProjection.FormatPickerMode(null, new[] { "Background" }) == null,
     "format picker buttons classify by their own events first, then the nearest single-mode name");
 Check(!NativeUIProjection.IsDisabledFormatMode("STANDARD") && !NativeUIProjection.IsDisabledFormatMode("CASUAL")
-    && !NativeUIProjection.IsDisabledFormatMode(null) && new[] { "WILD", "CLASSIC", "TWIST" }.All(NativeUIProjection.IsDisabledFormatMode),
-    "Standard and Casual stay selectable; Wild, Classic and Twist are shown but disabled");
+    && !NativeUIProjection.IsDisabledFormatMode(null) && NativeUIProjection.IsDisabledFormatMode("TWIST")
+    && NativeUIProjection.IsDisabledFormatMode("WILD") == !LocalDecks.WildEnabled
+    && NativeUIProjection.IsDisabledFormatMode("CLASSIC") == (LocalDecks.ClassicStarters.Count == 0),
+    "Classic and Wild pickers follow catalog availability; Standard and Casual stay selectable, Twist disabled");
 var dimmedColor = NativeUIProjection.DisabledFormatTint((1f, 0.8f, 0.6f, 0.9f), (0.2f, 0.2f, 0.2f, 1f));
 var dimmedTint = NativeUIProjection.DisabledFormatTint(null, (1f, 1f, 1f, 0.5f));
 Check(dimmedColor.HasValue && dimmedColor.Value.Property == "_Color"
@@ -1460,18 +1506,25 @@ bool switched = NativeUIProjection.FollowRankedPlayMode(true) && !NativeUIProjec
 bool followsAfter = NativeUIProjection.FollowRankedPlayMode(false) && !NativeUIProjection.CasualPlayMode;
 NativeUIProjection.CasualPlayMode = false;
 Check(kept && switched && followsAfter, "non-picker ranked-mode writes follow the remembered mode; a picker switch adopts its request once");
-Check(!NativeUIProjection.TryGetOnboardingOption(false, "HAS_SEEN_MULLIGAN", out _)
-    && !NativeUIProjection.TryGetOnboardingOption(false, "HAS_SEEN_THE_COIN", out _)
-    && !NativeUIProjection.TryGetOnboardingOption(false, "HAS_SEEN_STEALTH_TAUNTER", out _)
-    && !NativeUIProjection.TryGetOnboardingOption(true, "HEARTHSTONE_DUOS_PORTAL_TUTORIAL", out _)
-    && !NativeUIProjection.TryGetOnboardingOption(true, "HAS_SEEN_LOOT_IN_GAME_MULLIGAN_1_VO", out _),
+Check(!NativeUIProjection.TryGetOnboardingOption(false, false, "HAS_SEEN_MULLIGAN", out _)
+    && !NativeUIProjection.TryGetOnboardingOption(false, false, "HAS_SEEN_THE_COIN", out _)
+    && !NativeUIProjection.TryGetOnboardingOption(false, false, "HAS_SEEN_STEALTH_TAUNTER", out _)
+    && !NativeUIProjection.TryGetOnboardingOption(true, false, "HEARTHSTONE_DUOS_PORTAL_TUTORIAL", out _)
+    && !NativeUIProjection.TryGetOnboardingOption(true, false, "HAS_SEEN_LOOT_IN_GAME_MULLIGAN_1_VO", out _),
     "match onboarding projection preserves non-isolated and unsupported-mode hints");
-Check(!NativeUIProjection.TryGetOnboardingOption(false, "HAS_SEEN_COLLECTIONMANAGER", out _)
-    && !NativeUIProjection.TryGetOnboardingOption(true, "SHOW_SWITCH_TO_WILD_ON_PLAY_SCREEN", out _)
-    && !NativeUIProjection.TryGetOnboardingOption(true, "SOUND", out _)
-    && !NativeUIProjection.TryGetOnboardingOption(true, null, out _),
+Check(!NativeUIProjection.TryGetOnboardingOption(false, false, "HAS_SEEN_COLLECTIONMANAGER", out _)
+    && !NativeUIProjection.TryGetOnboardingOption(true, false, "SHOW_SWITCH_TO_WILD_ON_PLAY_SCREEN", out _)
+    && !NativeUIProjection.TryGetOnboardingOption(true, false, "SOUND", out _)
+    && !NativeUIProjection.TryGetOnboardingOption(true, false, null, out _),
     "onboarding projection preserves inactive, gameplay, unrelated and unknown options");
+Check(NativeUIProjection.CardInfoPaneTheme(3) == 2
+    && NativeUIProjection.CardInfoPaneTheme(2) == 2
+    && NativeUIProjection.CardInfoPaneTheme(1) == 1
+    && NativeUIProjection.CardInfoPaneTheme(4) == 4
+    && NativeUIProjection.CardInfoPaneTheme(0) == 0,
+    "card info pane maps Classic theme to Standard and leaves other formats unchanged");
 EndpointZeroTagsProjectionTests.Run();
+ReprintMergeChecks.Run();
 Console.WriteLine("PROJECTION TESTS PASS");
 class Publisher { private void OnNetCacheObjReceived<T>(T value) {} }
 class NoPublisher {}

@@ -1,4 +1,5 @@
 using System.Linq;
+using SabberStoneCore.Enchants;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -17,6 +18,7 @@ namespace SabberStoneCore.Actions
             if (controller.BoardZone.Any(m => m.Card.Id == "TIME_617" && !m.IsSilenced && !m.IsDormant && !m.ToBeDestroyed))
                 return true;
             if (DiscoverRealRules.TryReplaceNormalDraw(controller)) return true;
+            if (CardSets.Client.Adventures.TombsOfTerror.TombsRules.ReplacesTurnDraw(controller)) return true;
             if (controller.DeckZone.IsEmpty) return false;
             var effect = controller.AppliedEnchantments?.FirstOrDefault(e => e.Card.Id == "BE_250e");
             if (effect == null) return false;
@@ -83,7 +85,7 @@ namespace SabberStoneCore.Actions
                 card[PayloadRules.Stored] = 0;
                 // Publish the private destination before cost/SHOW packets, including delayed flushes.
                 card[GameTag.ZONE] = (int)Zone.HAND;
-                card.Cost = System.Math.Max(0, card.Cost - 1);
+                Effects.ReduceCost(1).ApplyTo(card);
                 Generic.AddHandPhase(controller, card);
                 if (controller.Game.History) controller.Game.PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
             }

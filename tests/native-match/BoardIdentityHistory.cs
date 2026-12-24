@@ -30,15 +30,23 @@ internal static partial class Program
         string hash = fixture.GetProperty("poolHash").GetString();
         var policy = (OfflinePoolPolicy)typeof(OfflinePoolPolicy).GetMethod("Parse", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)
             .Invoke(null, new object[] { XDocument.Load("tests/goldens/pools/" + hash + ".xml") });
-        var game = new SabberStoneCore.Model.Game(new GameConfig {
+        // This historical deck predates Felbat's history enrollment.
+        var historicalFelbat = Cards.FromId("EDR_892").Clone();
+        historicalFelbat.ConsumesHistory = false;
+        var config = new GameConfig {
             Player1Name = "Player", Player2Name = "RocketRhoda",
             Player1HeroClass = hero1.Class, Player1HeroCard = hero1,
             Player2HeroClass = hero2.Class, Player2HeroCard = hero2,
             Player1Deck = human.GetProperty("cards").EnumerateArray().Select(c => Cards.FromId(c.GetString())).ToList(),
-            Player2Deck = npc.GetProperty("cards").EnumerateArray().Select(c => Cards.FromId(c.GetString())).ToList(),
+            Player2Deck = npc.GetProperty("cards").EnumerateArray().Select(c =>
+                c.GetString() == historicalFelbat.Id ? historicalFelbat : Cards.FromId(c.GetString())).ToList(),
             RandomSeed = fixture.GetProperty("engineSeed").GetInt32(), FormatType = FormatType.FT_WILD,
             StartPlayer = 1, Shuffle = true, SkipMulligan = false, History = true, EnableCorpses = true,
-            Logging = false });
+            Logging = false };
+        // This journal predates #574. Reproduce the original four-card mulligan without changing modern games.
+        typeof(GameConfig).GetProperty("LegacyMulliganOrder", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .SetValue(config, true);
+        var game = new SabberStoneCore.Model.Game(config);
         typeof(SabberStoneCore.Model.Game).GetProperty("OfflinePools").SetValue(game, policy.BuildManifest());
         game.StartGame();
         var capture = new Capture(); var traces = new List<string>();

@@ -41,6 +41,12 @@ namespace SabberStoneCore.Model.Entities
 		/// <value><see cref="Entities.Weapon"/></value>
 		public Weapon Weapon { get; set; }
 
+        internal void InheritWeapon(Hero previousHero)
+        {
+            Weapon = previousHero?.Weapon;
+            Weapon?.PublishArmorAttackChange(System.Math.Max(0, previousHero.Armor));
+        }
+
         internal void ResolveFullHealthGrants()
         {
             if (!ReferenceEquals(Controller.Hero, this) || Health <= 0 || ToBeDestroyed || Damage != 0) return;
@@ -84,6 +90,15 @@ namespace SabberStoneCore.Model.Entities
 
 		public override int AttackDamage => Actions.DamageArithmetic.Add(base.AttackDamage, Game.CurrentPlayer != Controller ? 0 : Weapon?.AttackDamage ?? 0);
 
+        internal int AttackWithoutWeapon =>
+            Actions.DamageArithmetic.Cap((long)(_modifiedATK ?? Card.ATK) + (AuraEffects?.ATK ?? 0));
+
+        internal void RecordHeistAttackGain(int previous)
+        {
+            if (ReferenceEquals(Controller.Hero, this))
+                Game.Facts.HeistProgress(Controller, HeistProgressKind.HeroAttack, AttackWithoutWeapon - previous);
+        }
+
 		public int TotalAttackDamage => AttackDamage/* + (Weapon?.AttackDamage ?? 0)*/;
 
 		public override bool CanAttack
@@ -117,7 +132,7 @@ namespace SabberStoneCore.Model.Entities
 				SingleTask: SetGameTagTask { Tag: GameTag.EXHAUSTED, Amount: 0, Type: EntityType.HERO }
 			};
 
-		internal int AttackLimit => HasUnlimitedWeaponAttacks ? int.MaxValue : Actions.CombatRules.AttackLimit(this);
+		public int AttackLimit => HasUnlimitedWeaponAttacks ? int.MaxValue : Actions.CombatRules.AttackLimit(this);
 
 		internal void UpdateAttackReadinessAfterAttackLimitChange(int previousLimit)
 		{
@@ -145,10 +160,12 @@ namespace SabberStoneCore.Model.Entities
 			{
 				RemoveWeapon();
 				weapon.OrderOfPlay = Game.NextOop;
+				int previousWeaponAttack = weapon.AttackDamage;
 				Weapon = weapon;
 				Weapon[GameTag.ZONE] = (int)Enums.Zone.PLAY;
 				Weapon[GameTag.ZONE_POSITION] = 0;
 				EquippedWeapon = weapon.Id;
+				weapon.PublishArmorAttackChange(previousWeaponAttack);
 			}
 			finally
 			{
@@ -156,6 +173,7 @@ namespace SabberStoneCore.Model.Entities
 				UpdateAttackReadinessAfterAttackLimitChange(previousLimit);
 			}
 
+            Game.Facts.HeistProgress(Controller, HeistProgressKind.WeaponEquipped);
 			Game.TriggerManager.OnEquipWeaponTrigger(weapon);
 		}
 
@@ -173,6 +191,7 @@ namespace SabberStoneCore.Model.Entities
 			Game.TriggerManager.OnDeathTrigger(Weapon);
 
 			Game.Log(LogLevel.INFO, BlockType.PLAY, "Hero", !Game.Logging? "":$"Butcher's knife incoming to graveyard, say 'gugus' to {Weapon}");
+			Weapon.MarkDestroyed();
 			Controller.GraveyardZone.Add(Weapon);
 
 			ClearWeapon();
@@ -190,8 +209,11 @@ namespace SabberStoneCore.Model.Entities
 			if (Weapon.AppliedEnchantments != null && Weapon[GameTag.KEEP_ENCHANTMENTS] != 1)
 				for (int i = Weapon.AppliedEnchantments.Count - 1; i >= 0; i--)
 					Weapon.AppliedEnchantments[i].Remove();
+			var removedWeapon = Weapon;
+			int previousWeaponAttack = removedWeapon.AttackDamage;
 			Weapon = null;
 			EquippedWeapon = 0;
+			removedWeapon.PublishArmorAttackChange(previousWeaponAttack);
 			UpdateAttackReadinessAfterAttackLimitChange(previousLimit);
 		}
 

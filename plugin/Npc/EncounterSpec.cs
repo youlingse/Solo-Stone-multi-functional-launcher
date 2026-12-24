@@ -7,11 +7,28 @@ public sealed class EncounterSpec
 {
     // The player's side. Null hero or deck keeps the player's own deck; a run passes its run deck (any size, no deck rules).
     public string PlayerHero;
+    // A hero skin the client shows for the encounter's hero (presentation only; the engine plays PlayerHero / NpcHero).
+    public string PlayerHeroSkin, NpcHeroSkin;
     public IReadOnlyList<string> PlayerDeck;
+    public bool PlayerHasNoDeck;
+    public string PlayerHeroPower, NpcHeroPower;
+    public int PlayerRunLastSlot;
+    public IReadOnlyList<int> PlayerDeckSlotIds, PlayerPassiveSlotIds;
+    public IReadOnlyList<IReadOnlyList<string>> PlayerDeckEnchantments;
+    public int PlayerStartingMana, PlayerExtraDraws;
+    public bool? PlayerTimer;
+    public bool SkipMulligan, PreserveBossVoice, ForceFirstPlayer;
+    public int BossPhase;
+    public IReadOnlyList<int> BossPhaseThresholds;
+#if ENGINE_SOURCE
+    public System.Action<SabberStoneCore.Model.Game> PreOpeningSetup, OpeningChoice;
+#endif
     public int PlayerStartingHealth;
     public IReadOnlyList<string> PlayerLoadout;
     // Cards the player gets in hand after the mulligans (a run boss's rule).
     public IReadOnlyList<string> PlayerHand;
+    // Minions the player has in play from the start (e.g. Darius Crowley's Cannon).
+    public IReadOnlyList<string> PlayerBoard;
     // Bosses the player's run has defeated before this fight (its run-scaled treasures).
     public int PlayerBossesDefeated;
 
@@ -23,6 +40,8 @@ public sealed class EncounterSpec
     public string NpcName;
     // Minions the NPC has in play from the start (a run boss's starting board).
     public IReadOnlyList<string> NpcBoard;
+    // Weapon equipped on the NPC hero at start of game (e.g. Captain Shivers' Kingsbane).
+    public string NpcStartingWeapon;
     public int NpcStartingHealth, NpcStartingMana;
     public bool NpcCoin = true;
 
@@ -34,7 +53,12 @@ public sealed class EncounterSpec
     // NpcCardBack: the boss's card back id (Dungeon Run: 119 Candle King); 0 keeps the default.
     public int MissionId, BoardId, NpcCardBack;
 
-    public bool ReplacesPlayerDeck => PlayerDeck != null && PlayerDeck.Count > 0;
+    // A co-op boss game (Nefarian Rises!): both players are one team against a boss minion and share one result (engine
+    // GameConfig.Coop). HotSeat: Player 2 is a second person at this client, not the NPC (NativeMatch hands the client the seat
+    // whose turn it is).
+    public bool Coop, HotSeat;
+
+    public bool ReplacesPlayerDeck => PlayerDeck != null && (PlayerDeck.Count > 0 || PlayerHasNoDeck);
     public bool ReplacesNpcDeck => NpcDeck != null && (NpcDeck.Count > 0 || NpcHasNoDeck);
     public bool IsMission => MissionId != 0;
 }

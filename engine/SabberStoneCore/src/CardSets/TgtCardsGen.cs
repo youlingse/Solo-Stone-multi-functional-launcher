@@ -81,7 +81,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("AT_132_HUNTER", new CardDef(new Dictionary<PlayReq, int>() {{PlayReq.REQ_STEADY_SHOT,0},{PlayReq.REQ_MINION_OR_ENEMY_HERO,0}}, new Power
 			{
-				PowerTask = new DamageTask(3, EntityType.OP_HERO)
+				PowerTask = new CustomTask(BallistaShotDamage)
 			}));
 
 			// -------------------------------------- HERO_POWER - MAGE
@@ -213,10 +213,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("AT_039", new CardDef(new Power
 			{
-				// TODO [AT_039] Savage Combatant && Test: Savage Combatant_AT_039
 				InfoCardId = "AT_039e",
-				//PowerTask = null,
-				//Trigger = null,
 				Trigger = TriggerBuilder.Type(TriggerType.INSPIRE)
 					.SetTask(new AddEnchantmentTask("AT_039e", EntityType.HERO))
 					.GetTrigger()
@@ -248,18 +245,13 @@ namespace SabberStoneCore.CardSets
 			// [AT_041] Knight of the Wild - COST:7 [ATK:6/HP:6]
 			// - Set: tgt, Rarity: rare
 			// --------------------------------------------------------
-			// Text: Whenever you summon a Beast, reduce the Cost of this card by (1).
+			// Text: Costs (1) less for each Beast you've summoned this game.
 			// --------------------------------------------------------
 			cards.Add("AT_041", new CardDef(new Power
 			{
-				Trigger = TriggerBuilder
-					.Type(TriggerType.SUMMON)
-					.SetTask(new AddEnchantmentTask("AT_041e", EntityType.SOURCE))
-					.SetSource(TriggerSource.FRIENDLY)
-					.SetCondition(SelfCondition.IsRace(Race.BEAST))
-					.SetActivation(TriggerActivation.HAND)
-					.GetTrigger()
-			}));
+				Aura = new AdaptiveCostEffect(p => p.Game.HistoryFacts.Query.Summons().Count(f =>
+					f.ControllerId == p.Controller.Id && f.DefinitionKnown && f.Definition.ReadDefinition().IsRace(Race.BEAST)))
+			}) { Configure = card => card.ConsumesHistory = true });
 
 			// ----------------------------------------- MINION - DRUID
 			// [AT_042] Druid of the Saber - COST:2 [ATK:2/HP:1]
@@ -570,10 +562,10 @@ namespace SabberStoneCore.CardSets
 			}));
 
 			// ---------------------------------------- MINION - HUNTER
-			// [AT_063] Acidmaw - COST:7 [ATK:4/HP:2]
+			// [AT_063] Acidmaw - COST:3 [ATK:4/HP:2]
 			// - Race: beast, Set: tgt, Rarity: legendary
 			// --------------------------------------------------------
-			// Text: Whenever another minion takes damage, destroy it.
+			// Text: Whenever an enemy minion takes damage, destroy it.
 			// --------------------------------------------------------
 			// GameTag:
 			// - ELITE = 1
@@ -583,7 +575,7 @@ namespace SabberStoneCore.CardSets
 				Trigger = TriggerBuilder
 					.Type(TriggerType.TAKE_DAMAGE)
 					.SetTask(new DestroyTask(EntityType.TARGET))
-					.SetSource(TriggerSource.ALL_MINIONS_EXCEPT_SELF)
+					.SetSource(TriggerSource.OP_MINIONS)
 					.GetTrigger()
 			}));
 
@@ -697,9 +689,32 @@ namespace SabberStoneCore.CardSets
 				Trigger = new Trigger(TriggerType.CAST_SPELL)
 				{
 					TriggerSource = TriggerSource.FRIENDLY, // "each time YOU cast a spell"
-					SingleTask = ComplexTask.Create(
-						new RandomCardTask(CardType.INVALID, CardClass.HUNTER),
-						new AddStackTo(EntityType.HAND))
+					// A CustomTask so the pool can exclude AT_061 itself: the enchantment's source is
+					// AT_061e, and the collectible spell is not its own card identity.
+					SingleTask = new CustomTask((game, controller, source, target, stack) =>
+					{
+						var pool = Cards.RandomPool(game, PoolDestination.Hand, source, controller);
+						if (pool.Legacy)
+						{
+							// Legacy replays keep the frozen behaviour (including rolling AT_061)
+							// and do not write CREATOR tags.
+							ComplexTask.Create(new RandomCardTask(CardType.INVALID, CardClass.HUNTER),
+								new AddStackTo(EntityType.HAND)).Process(game, controller, source, target, stack);
+							return;
+						}
+						IReadOnlyList<Card> candidates = pool.WithoutSource(
+							pool.ClassOnly(CardClass.HUNTER)
+								.Where(p => !p.IsSameCardAs(Cards.FromId("AT_061"))).ToArray(),
+							source);
+						if (candidates.Count == 0)
+							return;
+						Card pick = candidates.Choose(game.Random);
+						game.OnRandomHappened(true);
+						IPlayable playable = Entity.FromCard(controller, pick);
+						playable[GameTag.CREATOR] = source.Id;
+						playable[GameTag.DISPLAYED_CREATOR] = source.Id;
+						Actions.Generic.AddHandPhase.Invoke(controller, playable);
+					})
 				}
 			}));
 
@@ -905,7 +920,6 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("AT_075", new CardDef(new Power
 			{
-				// TODO [AT_075] Warhorse Trainer && Test: Warhorse Trainer_AT_075
 				Aura = new Aura(AuraType.BOARD_EXCEPT_SOURCE, "AT_075e")
 				{
 					Condition = SelfCondition.IsSilverHandRecruit
@@ -1122,7 +1136,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("AT_075e", new CardDef(new Power
 			{
-				Enchant = Enchants.Enchants.GetAutoEnchantFromText("AT_075e")
+				Enchant = new OngoingEnchant(Effects.Attack_N(1))
 			}));
 
 			// ---------------------------------- ENCHANTMENT - PALADIN
@@ -1203,8 +1217,10 @@ namespace SabberStoneCore.CardSets
 				Trigger = TriggerBuilder
 					.Type(TriggerType.INSPIRE)
 					.SetTask(ComplexTask.Create(
-						new RandomCardTask(CardType.MINION, CardClass.INVALID, rarity: Rarity.LEGENDARY),
-						new SummonTask()))
+						new ConditionTask(EntityType.SOURCE, SelfCondition.IsNotBoardFull),
+						new FlagTask(true, ComplexTask.Create(
+							new RandomMinionTask(GameTag.RARITY, (int)Rarity.LEGENDARY),
+							new SummonTask()))))
 					.GetTrigger()
 			}));
 
@@ -1409,10 +1425,10 @@ namespace SabberStoneCore.CardSets
 			}));
 
 			// ----------------------------------------- MINION - ROGUE
-			// [AT_036] Anub'arak - COST:9 [ATK:8/HP:4]
+			// [AT_036] Anub'arak - COST:8 [ATK:8/HP:4]
 			// - Set: tgt, Rarity: legendary
 			// --------------------------------------------------------
-			// Text: <b>Deathrattle:</b> Return this to your hand and summon a 4/4 Nerubian.
+			// Text: <b>Deathrattle:</b> Summon a 4/4 Nerubian with "<b>Deathrattle:</b> Summon Anub'arak."
 			// --------------------------------------------------------
 			// GameTag:
 			// - ELITE = 1
@@ -1421,10 +1437,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("AT_036", new CardDef(new Power
 			{
-				// TODO Check powerlog
-				DeathrattleTask = ComplexTask.Create(
-					new ReturnHandTask(EntityType.SOURCE),
-					new SummonTask("AT_036t"))
+				DeathrattleTask = new SummonTask("AT_036t", SummonSide.DEATHRATTLE)
 			}));
 
 			// ------------------------------------------ SPELL - ROGUE
@@ -1450,7 +1463,7 @@ namespace SabberStoneCore.CardSets
 			}));
 
 			// ----------------------------------------- WEAPON - ROGUE
-			// [AT_034] Poisoned Blade - COST:2 [ATK:1/HP:0]
+			// [AT_034] Poisoned Blade - COST:2 [ATK:1/DURABILITY:3]
 			// - Set: tgt, Rarity: epic
 			// --------------------------------------------------------
 			// Text: Your Hero Power gives this weapon +1 Attack instead of replacing it.
@@ -1460,6 +1473,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("AT_034", new CardDef(new Power
 			{
+				// BasicHeroPowerRules applies Laced for each activation while this weapon is equipped.
 				InfoCardId = "AT_034e",
 			}) { Configure = card => card.Implemented = true });
 
@@ -1493,7 +1507,12 @@ namespace SabberStoneCore.CardSets
 			// [AT_036t] Nerubian (*) - COST:4 [ATK:4/HP:4]
 			// - Set: tgt,
 			// --------------------------------------------------------
-			cards.Add("AT_036t", new CardDef());
+			// Text: <b>Deathrattle:</b> Summon Anub'arak.
+			// --------------------------------------------------------
+			cards.Add("AT_036t", new CardDef(new Power
+			{
+				DeathrattleTask = new SummonTask("AT_036", SummonSide.DEATHRATTLE)
+			}));
 
 			// ------------------------------------------ SPELL - ROGUE
 			// [AT_035t] Nerubian Ambush! (*) - COST:3
@@ -1504,14 +1523,14 @@ namespace SabberStoneCore.CardSets
 			// GameTag:
 			// - TOPDECK = 1
 			// --------------------------------------------------------
+			var nerubianAmbush = ComplexTask.Create(
+				new ConditionTask(EntityType.SOURCE, SelfCondition.IsOpNotBoardFull),
+				new FlagTask(true, new SummonOpTask("FP1_007t")),
+				new DrawTask());
 			cards.Add("AT_035t", new CardDef(new Power
 			{
-				PowerTask = ComplexTask.Create(
-					new SummonOpTask("AT_036t"),
-					new DrawTask()),
-				TopdeckTask = ComplexTask.Create(
-					new SummonOpTask("AT_036t"),
-					new DrawTask())
+				PowerTask = nerubianAmbush,
+				TopdeckTask = nerubianAmbush
 			}));
 
 			// ----------------------------------------- WEAPON - ROGUE
@@ -1802,6 +1821,7 @@ namespace SabberStoneCore.CardSets
 				Trigger = TriggerBuilder
 					.Type(TriggerType.DISCARD)
 					.SetTask(new AddEnchantmentTask("AT_021e", EntityType.SOURCE))
+					.SetSource(TriggerSource.FRIENDLY)
 					.GetTrigger()
 			}));
 
@@ -2202,16 +2222,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("AT_070", new CardDef(new Power
 			{
-				Aura = new AdaptiveCostEffect(p =>
-				{
-					int count = 0;
-					ReadOnlySpan<Minion> board = p.Controller.BoardZone.GetSpan();
-					for (int i = 0; i < board.Length; i++)
-						if (board[i].IsRace(Race.PIRATE))
-							count++;
-
-					return count;
-				})
+				Aura = new AdaptiveCostEffect(p => p.Controller.BoardZone.CountInteractable(m => m.IsRace(Race.PIRATE)))
 			}));
 
 			// --------------------------------------- MINION - NEUTRAL
@@ -2843,7 +2854,7 @@ namespace SabberStoneCore.CardSets
 					{
 						EventMetaData data = p.Game.CurrentEventData;
 
-						((Character)p).TakeDamage(data.EventSource, data.EventNumber, combat: false, outgoingApplied: true);
+						((Character)p).TakeDamage(data.EventSource, data.EventNumber, combat: false, outgoingApplied: true, fatigue: data.IsFatigue);
 
 						data.EventNumber = 0;
 
@@ -3331,5 +3342,8 @@ namespace SabberStoneCore.CardSets
 			Neutral(cards);
 			NeutralNonCollect(cards);
 		}
+
+		private static void BallistaShotDamage(Game game, Controller c, IEntity source, IPlayable target, TaskStack stack) =>
+			new DamageTask(3, target != null ? EntityType.TARGET : EntityType.OP_HERO).Process(game, c, source, target, stack);
 	}
 }

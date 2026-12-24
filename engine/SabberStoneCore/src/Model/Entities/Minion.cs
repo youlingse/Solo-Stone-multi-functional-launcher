@@ -54,6 +54,16 @@ namespace SabberStoneCore.Model.Entities
 
         // Readiness granted by Rush/Charge must not erase the underlying summoning sickness.
         internal int BoardEntryTurn = -1;
+        internal const GameTag PendingPrelateTrigger = (GameTag)32816;
+
+        internal void ActivatePrelateTriggers()
+        {
+            if (IsSilenced || IsDormant || AppliedEnchantments == null) return;
+            foreach (var attachment in AppliedEnchantments)
+                if (attachment.NativeTags.Remove(PendingPrelateTrigger) && attachment.ActivatedTrigger == null)
+                    attachment.Power.Trigger?.Activate(attachment);
+        }
+
         internal HistoryDeathCause PendingHistoryDeathCause;
         internal int HistoryDeathSourceId,HistoryDeathSourceControllerId;
         internal long HistoryDeathCastId,HistoryDeathResolutionId,HistoryDeathDamageSequence;
@@ -99,11 +109,20 @@ namespace SabberStoneCore.Model.Entities
             }
         }
 
+        internal void UpdateAttackReadinessAfterWindfuryGain()
+        {
+            if (BoardEntryTurn == Game.Turn && !HasCharge && !IsRush) return;
+            if (IsExhausted && HasWindfury && !Untouchable && NumAttacksThisTurn > 0
+                && NumAttacksThisTurn < Actions.CombatRules.AttackLimit(this))
+                IsExhausted = false;
+        }
+
         // An added Charge or Rush (a counting aura or enchantment) gives the same readiness as entering play with it;
         // SET keyword effects already did this, an ADD left the minion exhausted.
         internal void UpdateAttackReadinessAfterKeywordGain()
         {
-            if (Zone != Controller.BoardZone || BoardEntryTurn != Game.Turn || Controller != Game.CurrentPlayer) return;
+            if (Controller == null || Zone != Controller.BoardZone || BoardEntryTurn != Game.Turn
+                || Controller != Game.CurrentPlayer) return;
             if (IsDormant || NumAttacksThisTurn >= Actions.CombatRules.AttackLimit(this)) return;
             if (HasCharge)
             {
@@ -145,11 +164,17 @@ namespace SabberStoneCore.Model.Entities
 		public void Silence()
 		{
 			if (IsDormant) return;
+			// Tag 314: a minion that cannot be silenced (a co-op boss, a card that pins its own text) keeps every keyword,
+			// enchantment and trigger a silence would strip.
+			if (this[GameTag.CANT_BE_SILENCED] > 0) return;
             if (OngoingEffect is SabberStoneCore.Auras.EnrageEffect enrage) { enrage.Remove(); enrage.Update(); }
             Actions.PayloadRules.Clear(this, Actions.PayloadPolicy.Silence);
 			if (Actions.HeraldRules.IsSoldier(Card))
             {
-                this[GameTag.TAG_SCRIPT_DATA_NUM_1] = 0;
+                // #275: Silence returns the Soldier to its printed self, so the text counter follows the printed card
+                // ("Deal 2 damage"), never a fabricated 0 ("Deal 0 damage"). The realized factor resets here; the
+                // scaled Cost resets with the stat block below, after enchantment removal.
+                this[GameTag.TAG_SCRIPT_DATA_NUM_1] = Card[GameTag.TAG_SCRIPT_DATA_NUM_1];
                 this[Actions.HeraldRules.RealizedFactor] = 0;
             }
             // remove keywords
@@ -161,7 +186,11 @@ namespace SabberStoneCore.Model.Entities
             CantAttackHeroes = false;
             if (Card.CantAttack && CantAttack) CantAttack = false; // the card's own printed "Can't attack" is silenceable text; a ban another effect set stays (B16TimersBoundaryProof.Unpinned_Control, SilenceCantAttackProof)
 			HasWindfury = false;
-            if (this[GameTag.MEGA_WINDFURY] > 0) this[GameTag.MEGA_WINDFURY] = 0;
+            if (this[GameTag.MEGA_WINDFURY] > 0)
+            {
+                this[GameTag.MEGA_WINDFURY] = 0;
+                UpdateAttackReadinessAfterKeywordLoss();
+            }
             if (this[GameTag.IMMUNE_WHILE_ATTACKING] > 0) this[GameTag.IMMUNE_WHILE_ATTACKING] = 0;
             if (this[Actions.CombatRules.Tag4128] > 0) this[Actions.CombatRules.Tag4128] = 0;
 			HasDivineShield = false;
@@ -172,6 +201,8 @@ namespace SabberStoneCore.Model.Entities
 			HasLifeSteal = false;
 			Poisonous = false;
 			this[GameTag.REBORN] = 0;
+			// Spellburst is silenceable text: the icon clears with the tag, and the listener dies with ActivatedTrigger below.
+			if (this[GameTag.SPELLBURST] > 0) this[GameTag.SPELLBURST] = 0;
 			//CantBeTargetedByHeroPowers = false;
 			CantBeTargetedBySpells = false;
 			IsImmune = false;
@@ -197,11 +228,17 @@ namespace SabberStoneCore.Model.Entities
 					AppliedEnchantments[i].Remove();
 				}
 
-			// reset ATK and Health
-			AttackDamage = Card.ATK;
+			// An external SET aura supplies the entire stat, including the printed base.
+			AttackDamage = AuraEffects?.HasSet(GameTag.ATK) == true ? 0 : Card.ATK;
 
-			int cardBaseHealth = Card.Health;
-			if (Damage > 0 && (AuraEffects?.Health ?? 0) != 0)
+			// #275: the Soldier's scaled Cost resets here, beside the ATK/HEALTH resets and after enchantment
+			// removal, so the ATK, HEALTH and COST tag changes stay contiguous for NativeMatch.AppendHeraldDefinitions.
+			if (Actions.HeraldRules.IsSoldier(Card))
+				ResetCost();
+
+			bool healthSet = AuraEffects?.HasSet(GameTag.HEALTH) == true;
+			int cardBaseHealth = healthSet ? 0 : Card.Health;
+			if (healthSet || (Damage > 0 && (AuraEffects?.Health ?? 0) != 0))
 			{
 				// Only removed local Health reduces damage; external aura Health survives Silence.
 				int removedHealth = BaseHealth - AuraEffects.Health - cardBaseHealth;
@@ -266,7 +303,12 @@ namespace SabberStoneCore.Model.Entities
             _modifiedCantBeTargetedBySpells = null;
             if (_history && wasUntargetable != Card.CantBeTargetedBySpells)
                 Game.PowerHistory.Add(SabberStoneCore.Kettle.PowerHistoryBuilder.TagChange(Id, GameTag.CANT_BE_TARGETED_BY_SPELLS, Card.CantBeTargetedBySpells ? 1 : 0));
-            bool resetCost = Actions.CostRules.RemoveNumericEnchantments(this) || Card.Id == "JAIL_453";
+            // A Herald-scaled Soldier leaves the board a fresh card: ConfigureSummon set its Cost with
+            // SetCostValue(persistent:false), which the numeric-enchantment removal never sees, so the printed-Cost reset
+            // Silence does (#275) is forced here too. ResetCost sends the printed COST on the wire; the definition follows
+            // (RealizedFactor is wiped with the tags, so the ChangeDef says printed).
+            bool resetCost = Actions.CostRules.RemoveNumericEnchantments(this) || Card.Id == "JAIL_453"
+                || Actions.HeraldRules.IsSoldier(Card);
             // Leaving the board or the deck makes a fresh copy: every enchantment goes (retail "Return to hand": damage,
             // enchantments and Silences are removed). Only ongoing-aura presentations stay; their aura owns them and
             // re-applies or drops them as the minion's location changes (Crystal Core keeps working in hand).
@@ -371,7 +413,8 @@ namespace SabberStoneCore.Model.Entities
 			get
 			{
 				// check if we got a slot on board for minions
-				if (Controller.BoardZone.IsFull && (!Actions.EitherSideRules.Supports(Card) || Controller.Opponent.BoardZone.IsFull))
+				if (Controller.BoardZone.IsFull && !Tasks.SimpleTasks.MagneticTask.CanAttach(this)
+                    && (!Actions.EitherSideRules.Supports(Card) || Controller.Opponent.BoardZone.IsFull))
 				{
 					Game.Log(LogLevel.VERBOSE, BlockType.PLAY, "Playable",
 						!Game.Logging? "":$"{this} isn't playable, because not enough place on board.");
@@ -387,17 +430,66 @@ namespace SabberStoneCore.Model.Entities
 			return new Minion(in controller, this);
 		}
 
-        internal void ClearNativeKeywords()
+        // Overrides on the old form. Readiness is recomputed by ChangeEntity after the new
+        // definition is bound. Zone, controller, and in-flight combat bookkeeping follow the actor.
+        private static readonly GameTag[] TransformStatusTags = {
+            GameTag.FROZEN, GameTag.SILENCED, GameTag.IMMUNE, GameTag.IMMUNE_WHILE_ATTACKING,
+            GameTag.STEALTH, GameTag.TAUNT, GameTag.DIVINE_SHIELD, GameTag.WINDFURY, GameTag.MEGA_WINDFURY,
+            GameTag.POISONOUS, GameTag.LIFESTEAL, GameTag.REBORN, GameTag.HAS_BEEN_REBORN,
+            GameTag.CHARGE, GameTag.RUSH, GameTag.CANT_ATTACK, GameTag.CANNOT_ATTACK_HEROES,
+            GameTag.CANT_BE_TARGETED_BY_SPELLS, GameTag.CANT_BE_TARGETED_BY_HERO_POWERS,
+            GameTag.CANT_BE_TARGETED_BY_OPPONENTS, GameTag.CANT_BE_FROZEN, GameTag.CANT_BE_SILENCED,
+            GameTag.DEATHRATTLE, GameTag.BATTLECRY, GameTag.INSPIRE, GameTag.SPELLBURST,
+            GameTag.SPELLPOWER, GameTag.ENRAGED, GameTag.TRIGGER_VISUAL, Actions.CombatRules.Tag4128,
+            GameTag.ARMOR, GameTag.HEALTH_MINIMUM, GameTag.DAMAGE, GameTag.NUM_ATTACKS_THIS_TURN,
+            GameTag.DORMANT_AWAKENED_THIS_TURN, Actions.BonusEffects.Keyword1, Actions.BonusEffects.Keyword2
+        };
+
+        internal EntityData CaptureTransformStatus(Card replacement)
+        {
+            EntityData changes = null;
+            foreach (var tag in TransformStatusTags)
+            {
+                if (!_data.TryGetValue(tag, out int oldValue) || oldValue == replacement[tag]) continue;
+                (changes ??= new EntityData())[tag] = replacement[tag];
+            }
+            if (_modifiedImmune == true && replacement[GameTag.IMMUNE] == 0)
+                (changes ??= new EntityData())[GameTag.IMMUNE] = 0;
+            return changes;
+        }
+
+        internal void ClearTransformStatus(Card replacement)
+        {
+            foreach (var tag in TransformStatusTags) _data.Remove(tag);
+            _modifiedImmune = null;
+            // CantAttackHeroes reads an instance tag, normally initialized by the zone-entry trigger.
+            if (replacement[GameTag.CANNOT_ATTACK_HEROES] != 0)
+                _data[GameTag.CANNOT_ATTACK_HEROES] = replacement[GameTag.CANNOT_ATTACK_HEROES];
+            _data.Remove(Actions.BonusEffects.State);
+            Game.OneTurnEffects.RemoveAll(effect => effect.entityId == Id);
+        }
+
+        internal void ClearNativeKeywords(bool clearTransformOverrides = true)
         {
             foreach (var tag in new[] { GameTag.DIVINE_SHIELD, GameTag.TAUNT, GameTag.STEALTH,
                 GameTag.CHARGE, GameTag.WINDFURY, GameTag.POISONOUS, GameTag.LIFESTEAL,
-                GameTag.RUSH, GameTag.REBORN, GameTag.CANT_BE_TARGETED_BY_SPELLS })
+                GameTag.RUSH, GameTag.REBORN })
+                Clear(tag);
+            if (clearTransformOverrides)
+            {
+                Clear(GameTag.HAS_BEEN_REBORN);
+                if (!Game.LegacyPoolReplay) Clear(GameTag.SILENCED);
+                Clear(GameTag.DEATHRATTLE);
+                Clear(GameTag.SPELLBURST);
+            }
+            Clear(GameTag.CANT_BE_TARGETED_BY_SPELLS);
+
+            void Clear(GameTag tag)
             {
                 int before = this[tag];
                 if (_data.Remove(tag) && _history && this[tag] != before)
                     Game.PowerHistory.Add(SabberStoneCore.Kettle.PowerHistoryBuilder.TagChange(Id, tag, this[tag]));
             }
-
         }
 
 		/// <summary>The pending death comes from damage alone and Health is above 0 again: the death check spares it.</summary>
@@ -444,6 +536,7 @@ namespace SabberStoneCore.Model.Entities
             Actions.CostRules.ClearScalarAuraMemory(this);
 			_costManager?.ResetEnchantments();
 			_modifiedCost = null;
+            _explicitCost = null;
 			_modifiedStealth = null;
 			_modifiedTaunt = null;
 			_modifiedCantBeTargetedBySpells = null;
@@ -509,6 +602,7 @@ namespace SabberStoneCore.Model.Entities
                 bool hadWindfury = HasWindfury;
                 this[GameTag.WINDFURY] = value ? 1 : 0;
                 if (hadWindfury && !HasWindfury) UpdateAttackReadinessAfterKeywordLoss();
+                else if (!hadWindfury && HasWindfury) UpdateAttackReadinessAfterWindfuryGain();
             }
 		}
 
@@ -543,7 +637,8 @@ namespace SabberStoneCore.Model.Entities
 		}
 
 		// Silence removes the Freeze keyword from any freezing minion (retail), not only the Wings.
-		public bool Freeze => Card.Freeze && !IsSilenced;
+		// Frost Elemental carries FREEZE for its Battlecry's presentation.
+		public bool Freeze => Card.Freeze && !IsSilenced && Card.Id != "EX1_283" && Card.Id != "VAN_EX1_283";
 
 		public bool Poisonous
 		{
@@ -574,20 +669,6 @@ namespace SabberStoneCore.Model.Entities
 
         public bool Untouchable => Card.Untouchable || IsDormant;
 
-        internal int? CopiedDormantState;
-
-        internal void StartDormant()
-        {
-            if (Card.Id != "CORE_BT_156" && Card.Id != "EDR_469") return;
-            bool copied = CopiedDormantState.HasValue;
-            int dormant = CopiedDormantState ?? 1;
-            CopiedDormantState = null;
-            this[GameTag.DORMANT] = dormant;
-            this[GameTag.DORMANT_VISUAL] = dormant;
-            this[GameTag.UNTOUCHABLE] = dormant;
-            if (!copied) this[GameTag.TAG_SCRIPT_DATA_NUM_1] = Card.Id == "CORE_BT_156" ? 2 : 0;
-        }
-
         internal void LeaveDormant()
         {
             if (!IsDormant) return;
@@ -596,25 +677,6 @@ namespace SabberStoneCore.Model.Entities
             this[GameTag.UNTOUCHABLE] = 0;
             this[GameTag.TAG_SCRIPT_DATA_NUM_1] = 0;
             AttackableByRush = false;
-            RemoveDormantCondition();
-        }
-
-        internal void EnsureDormantCondition()
-        {
-            if (!IsDormant || Card.Id != "EDR_469") return;
-            if (AppliedEnchantments != null)
-                foreach (Enchantment condition in AppliedEnchantments)
-                    if (condition.Card.Id == "EDR_469e") return;
-            Card card = Cards.FromId("EDR_469e");
-            Enchantment helper = Enchantment.GetInstance(Controller, this, this, card);
-            card.Power.Trigger.Activate(helper);
-        }
-
-        internal void RemoveDormantCondition()
-        {
-            if (AppliedEnchantments == null) return;
-            for (int i = AppliedEnchantments.Count - 1; i >= 0; i--)
-                if (AppliedEnchantments[i].Card.Id == "EDR_469e") AppliedEnchantments[i].Remove();
         }
 
         internal void TickDormant()
@@ -632,7 +694,6 @@ namespace SabberStoneCore.Model.Entities
             this[GameTag.DORMANT_VISUAL] = 0;
             this[GameTag.UNTOUCHABLE] = 0;
             this[GameTag.DORMANT_AWAKENED_THIS_TURN] = 1;
-            RemoveDormantCondition();
             IsExhausted = !HasCharge;
             BoardZone.InitialiseMinion(this);
             if (IsRush || HasCharge) IsExhausted = false;
@@ -659,7 +720,8 @@ namespace SabberStoneCore.Model.Entities
             {
                 bool hadRush = IsRush;
                 this[GameTag.RUSH] = value ? 1 : 0;
-                if (hadRush && !IsRush) UpdateAttackReadinessAfterKeywordLoss();
+                if (!hadRush && IsRush) UpdateAttackReadinessAfterKeywordGain();
+                else if (hadRush && !IsRush) UpdateAttackReadinessAfterKeywordLoss();
             }
 		}
 

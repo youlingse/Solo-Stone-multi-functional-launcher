@@ -109,6 +109,7 @@ internal static partial class NativeAdmission
                 else if (data.HasMetaData && (int)data.MetaData.Type == 21) current = null;
             }
         }
+        int localController = 1;
         var state = new Dictionary<int, EntityState>();
         EntityState Entity(int id) { if (!state.TryGetValue(id, out var entity)) state[id] = entity = new(); return entity; }
         var faults = new List<Fault>();
@@ -170,7 +171,7 @@ internal static partial class NativeAdmission
         {
             var start = segment.Block.Start;
             if ((int)start.Type != (int)BlockType.PLAY || !state.TryGetValue(start.Source, out var played)
-                || played.Controller != 1 || played.Zone != (int)SabberStoneCore.Enums.Zone.HAND || played.Type is 1 or 2 or 6) return;
+                || played.Controller != localController || played.Zone != (int)SabberStoneCore.Enums.Zone.HAND || played.Type is 1 or 2 or 6) return;
             int ZoneTag(PowerHistoryData data, int id)
             {
                 var shown = data.HasShowEntity ? data.ShowEntity : data.HasChangeEntity ? data.ChangeEntity : null;
@@ -207,10 +208,6 @@ internal static partial class NativeAdmission
                 else if (data.HasTagChange && data.TagChange.Entity != start.Source && !Cardless(data.TagChange.Entity)
                     && data.TagChange.Tag is (int)GameTag.ZONE or (int)GameTag.CONTROLLER)
                 {
-                    // A weapon replaced by the played weapon leaves in this list (live-checked, #83; the client's weapon zone owns it).
-                    if (played.Type == (int)CardType.WEAPON && data.TagChange.Tag == (int)GameTag.ZONE
-                        && data.TagChange.Value == (int)SabberStoneCore.Enums.Zone.GRAVEYARD
-                        && state.TryGetValue(data.TagChange.Entity, out var oldWeapon) && oldWeapon.Type == (int)CardType.WEAPON) continue;
                     if (data.TagChange.Tag == (int)GameTag.ZONE && Zone(data.TagChange.Entity) != data.TagChange.Value)
                         faults.Add(new("R7", task.Row, start.Source, data.TagChange.Entity, $"card moved to zone {data.TagChange.Value} in the predicted PLAY list", played.Card));
                     else if (data.TagChange.Tag == (int)GameTag.CONTROLLER)
@@ -255,6 +252,7 @@ internal static partial class NativeAdmission
             var create = data.CreateGame ?? data.ResetGame?.CreateGame;
             if (create != null)
             {
+                localController = create.Players.FirstOrDefault(p => p.GameAccountId?.Lo == 1)?.Id ?? 1;
                 Entity(create.GameEntity.Id).Tags(create.GameEntity.Tags);
                 foreach (var player in create.Players) Entity(player.Entity.Id).Tags(player.Entity.Tags);
             }
@@ -291,7 +289,7 @@ internal static partial class NativeAdmission
                 if ((int)start.Type == (int)BlockType.PLAY && source.Controller == 2 && source.Card.Length == 0
                     && !(source.Secret == 1 && source.Type == (int)CardType.SPELL))
                     faults.Add(new("R2", i, start.Source, start.Source, "anonymous opposing PLAY is not a typed Secret"));
-                if ((int)start.Type == (int)BlockType.POWER && source.Card == "CORE_EX1_323")
+                if ((int)start.Type == (int)BlockType.POWER && (source.Card == "CORE_EX1_323" || source.Card == "VAN_EX1_323"))
                 {
                     var types = block.Tasks.Where(t => t.Data.HasFullEntity)
                         .SelectMany(t => t.Data.FullEntity.Tags).Where(t => t.Name == (int)GameTag.CARDTYPE).Select(t => t.Value).ToHashSet();

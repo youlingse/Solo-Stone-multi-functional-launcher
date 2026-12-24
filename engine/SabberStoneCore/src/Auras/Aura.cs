@@ -114,7 +114,7 @@ namespace SabberStoneCore.Auras
 			Effects = prototype.Effects;
 			Condition = prototype.Condition;
 			RemoveTrigger = prototype.RemoveTrigger;
-			EnchantmentCard = prototype.EnchantmentCard;
+			EnchantmentCard = Loader.ClassicMatchCatalog.Resolve(owner.Game, prototype.EnchantmentCard);
 			Restless = prototype.Restless;
 			On = prototype.On;
 
@@ -140,7 +140,7 @@ namespace SabberStoneCore.Auras
 			// lazily written field leaks into every later snapshot/history definition that freezes it (det466).
 			var instance = new Aura(this, owner);
 			if (instance.Effects == null)
-				instance.Effects = EnchantmentCard.Power.Enchant.Effects;
+				instance.Effects = instance.EnchantmentCard.Power.Enchant.Effects;
 
 			AddToGame(owner, instance);
 
@@ -171,6 +171,14 @@ namespace SabberStoneCore.Auras
 
 			if (!cloning && !Restless)
 				instance.AuraUpdateInstructionsQueue.Enqueue(new AuraUpdateInstruction(Instruction.AddAll), 1);
+			else if (cloning && Game != null && Game != owner.Game
+				&& (Type == AuraType.HAND_AND_DECK || Type == AuraType.OP_HAND_AND_DECK))
+				foreach (var pending in AuraUpdateInstructionsQueue)
+				{
+					var source = pending.Src == null ? null : owner.Game.IdEntityDic[pending.Src.Id];
+					int priority = pending.Instruction == Instruction.RemoveAll ? 0 : pending.Instruction == Instruction.Add ? 2 : 1;
+					instance.AuraUpdateInstructionsQueue.Enqueue(new AuraUpdateInstruction(source, pending.Instruction), priority);
+				}
 
 			#region WIP: Correct History
 			//if (cloning || !owner.Game.History) return;
@@ -244,6 +252,8 @@ namespace SabberStoneCore.Auras
 			}
 
 			Util.PriorityQueue<AuraUpdateInstruction> queue = AuraUpdateInstructionsQueue;
+			bool held = Type == AuraType.HAND_AND_DECK || Type == AuraType.OP_HAND_AND_DECK;
+			List<IPlayable> movedFromHeldZone = null;
 
 			while (queue.Count != 0)
 			{
@@ -259,15 +269,42 @@ namespace SabberStoneCore.Auras
 						break;
 					case Instruction.Add:
 						if (!addAllProcessed)
-							Apply(inst.Src);
+						{
+							IPlayable added = held ? CurrentEntity(inst.Src) : inst.Src;
+							if ((!held || InHeldAuraZone(added)) && IsCurrentPowerTarget(added)) Apply(added);
+						}
 						break;
 					case Instruction.Remove:
-						DeApply(inst.Src);
+						IPlayable removed = held ? CurrentEntity(inst.Src) : inst.Src;
+						if (removed == null) break;
+						DeApply(removed);
+						if (held) (movedFromHeldZone ??= new List<IPlayable>()).Add(removed);
 						break;
 					default:
 						throw new ArgumentOutOfRangeException();
 				}
 			}
+
+			// AddAll may already have processed a card that moved from deck to hand. Restore its aura after removals.
+			if (movedFromHeldZone != null)
+				foreach (IPlayable queued in movedFromHeldZone)
+				{
+					IPlayable current = CurrentEntity(queued);
+					if (InHeldAuraZone(current)) Apply(current);
+				}
+		}
+
+		// Held transforms can replace the queued object while keeping its entity id.
+		private IPlayable CurrentEntity(IPlayable queued) =>
+			Game.IdEntityDic.TryGetValue(queued.Id, out IPlayable current) ? current : null;
+
+		// A power can move again before its queued aura addition runs.
+		private bool IsCurrentPowerTarget(IPlayable queued)
+		{
+			if (Type != AuraType.HEROPOWER && Type != AuraType.OP_HEROPOWER) return true;
+			var controller = Type == AuraType.HEROPOWER ? Owner.Controller : Owner.Controller.Opponent;
+			return queued is HeroPower power && power.Controller == controller
+				&& (controller.Hero.HeroPower == power || controller.SecondaryHeroPower == power);
 		}
 
 		/// <summary>
@@ -295,6 +332,14 @@ namespace SabberStoneCore.Auras
 					break;
 				case AuraType.OP_HAND:
 					Owner.Controller.Opponent.HandZone.Auras.Remove(this);
+					break;
+				case AuraType.HAND_AND_DECK:
+					Owner.Controller.HandZone.Auras.Remove(this);
+					Owner.Controller.DeckZone.Auras.Remove(this);
+					break;
+				case AuraType.OP_HAND_AND_DECK:
+					Owner.Controller.Opponent.HandZone.Auras.Remove(this);
+					Owner.Controller.Opponent.DeckZone.Auras.Remove(this);
 					break;
 				case AuraType.HANDS:
 					Owner.Controller.HandZone.Auras.Remove(this);
@@ -368,6 +413,12 @@ namespace SabberStoneCore.Auras
 			AuraUpdateInstructionsQueue.Enqueue(new AuraUpdateInstruction(playable, Instruction.Remove), 1);
 		}
 
+		private bool InHeldAuraZone(IPlayable entity)
+		{
+			var controller = Type == AuraType.HAND_AND_DECK ? Owner.Controller : Owner.Controller.Opponent;
+			return entity != null && (entity.Zone == controller.HandZone || entity.Zone == controller.DeckZone);
+		}
+
 		private void UpdateInternal()
 		{
 			if (!On) return;
@@ -414,6 +465,14 @@ namespace SabberStoneCore.Auras
 					break;
 				case AuraType.OP_HAND:
 					Owner.Controller.Opponent.HandZone.ForEach(Apply);
+					break;
+				case AuraType.HAND_AND_DECK:
+					Owner.Controller.HandZone.ForEach(Apply);
+					Owner.Controller.DeckZone.ForEach(Apply);
+					break;
+				case AuraType.OP_HAND_AND_DECK:
+					Owner.Controller.Opponent.HandZone.ForEach(Apply);
+					Owner.Controller.Opponent.DeckZone.ForEach(Apply);
 					break;
 				case AuraType.HANDS:
 					Owner.Controller.HandZone.ForEach(Apply);
@@ -494,8 +553,14 @@ namespace SabberStoneCore.Auras
 					(id, idDict, effs) =>
 					{
 						IPlayable entity = idDict[id];
+						if (entity is Unknown) return;
 						for (int i = 0; i < effs.Length; i++)
 							effs[i].RemoveAuraFrom(entity, _ownerId);
+						// Hand glow flags carry no enchantment actor: publish the cleared value or the client keeps
+						// the glow after the aura's owner died, was silenced or transformed (BOT_103 LUNAHIGHLIGHTHINT).
+						if (Game.History && Array.Exists(effs, e => e.Tag == GameTag.LUNAHIGHLIGHTHINT))
+							Game.PowerHistory.Add(PowerHistoryBuilder.TagChange(entity.Id, GameTag.LUNAHIGHLIGHTHINT,
+								entity[GameTag.LUNAHIGHLIGHTHINT]));
 					});
 			}
 
@@ -511,6 +576,7 @@ namespace SabberStoneCore.Auras
 					(id, ownerId, idDict) =>
 					{
 						IPlayable entity = idDict[id];
+						if (entity is Unknown) return;
 						for (int i = entity.AppliedEnchantments.Count - 1; i >= 0; i--)
 							if (entity.AppliedEnchantments[i].Creator.Id == ownerId)
 								entity.AppliedEnchantments[i].Remove();
@@ -540,6 +606,7 @@ namespace SabberStoneCore.Auras
 		{
 			if (!AppliedEntityIdCollection.Remove(entity.Id))
 				return;
+			if (entity is Unknown) return;
 
 			for (int i = 0; i < Effects.Length; i++)
 			{
@@ -601,7 +668,7 @@ namespace SabberStoneCore.Auras
 		/// </summary>
 		private void Apply(IPlayable entity)
 		{
-			if (entity is Minion dormant && dormant.Untouchable) return;
+			if (entity is Unknown || entity is Minion dormant && dormant.Untouchable) return;
             if (entity != null && AppliedEntityIdCollection.Contains(entity.Id)) return;
 			if (entity == null)
 				throw new ArgumentNullException();
@@ -662,6 +729,10 @@ namespace SabberStoneCore.Auras
 				case AuraType.BOARD:
 					Owner.Controller.BoardZone.ForEach(Renew);
 					break;
+                case AuraType.BOARD_EXCEPT_SOURCE:
+                    foreach (var minion in Owner.Controller.BoardZone.Interactable)
+                        if (minion != Owner) Renew(minion);
+                    break;
                 case AuraType.OP_BOARD:
                     Owner.Controller.Opponent.BoardZone.ForEach(Renew);
                     break;
@@ -709,6 +780,14 @@ namespace SabberStoneCore.Auras
 				case AuraType.OP_HAND:
 					owner.Controller.Opponent.HandZone.Auras.Add(aura);
 					break;
+				case AuraType.HAND_AND_DECK:
+					owner.Controller.HandZone.Auras.Add(aura);
+					owner.Controller.DeckZone.Auras.Add(aura);
+					break;
+				case AuraType.OP_HAND_AND_DECK:
+					owner.Controller.Opponent.HandZone.Auras.Add(aura);
+					owner.Controller.Opponent.DeckZone.Auras.Add(aura);
+					break;
 				case AuraType.HANDS:
 					owner.Controller.HandZone.Auras.Add(aura);
 					owner.Controller.Opponent.HandZone.Auras.Add(aura);
@@ -748,5 +827,15 @@ namespace SabberStoneCore.Auras
 
 		// For debugging
 		public IReadOnlyList<IPlayable> AppliedEntities => AppliedEntityIdCollection.Select(i => Game.IdEntityDic[i]).ToArray();
+
+		internal int SetAuraContribution(int entityId, GameTag tag)
+		{
+			if (AppliedEntityIdCollection == null || !AppliedEntityIdCollection.Contains(entityId)) return 0;
+			int sum = 0;
+			for (int i = 0; i < Effects.Length; i++)
+				if (Effects[i].Tag == tag && Effects[i].Operator == EffectOperator.SET)
+					sum += Effects[i].Value;
+			return sum;
+		}
 	}
 }

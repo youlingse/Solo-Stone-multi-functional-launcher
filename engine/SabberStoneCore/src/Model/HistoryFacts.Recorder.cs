@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model.Entities;
@@ -15,6 +16,7 @@ namespace SabberStoneCore.Model
 		{
 			if(ownerId!=Player1.PlayerId && ownerId!=Player2.PlayerId) throw new ArgumentOutOfRangeException(nameof(ownerId));
 			HistoryFacts=HistoryFacts.ProjectForFairView(this, ownerId, publiclyKnownHand);
+            Actions.CardClassRules.HideHandEntryCount(ownerId == Player1.PlayerId ? Player2 : Player1);
 		}
 	}
 	// The only gameplay writer. Scopes are invocation-local, never cloned or hydrated.
@@ -25,8 +27,8 @@ namespace SabberStoneCore.Model
 		private int Active=>_game.CurrentPlayer?.Id ?? 0;
 		private long Seq=>Store.Sequence;
 		private int Turn=>_game.Turn;
-		private int _playing, _otherBoardEntry, _handEntity, _moving, _turnStartDraw;
-		private HistoryBoardIdentity _movedBoard;
+		private int _playing, _handEntity, _turnStartDraw;
+		private readonly Dictionary<int, HistoryBoardIdentity> _movingBoards = new();
 		private bool _playBoardPending;
 		private int _choiceOffers;
         internal bool CreatingChoiceOffers => _choiceOffers != 0;
@@ -60,9 +62,9 @@ namespace SabberStoneCore.Model
 		}
 		internal IDisposable ControlTransfer(Minion entity,IEntity source)
 		{
-			int oldEntity=_moving; var oldBoard=_movedBoard;
+			bool alreadyMoving=_movingBoards.TryGetValue(entity.Id,out var oldBoard);
 			int from=entity.Controller.Id;var moved=Store.Board(entity.Id);
-			_moving=entity.Id; _movedBoard=Store.Board(entity.Id); _otherBoardEntry++;
+			_movingBoards[entity.Id]=moved;
 			return new Cleanup(()=>{
 				var current=Store.Board(entity.Id);
 				if(moved!=null && current!=null && from!=entity.Controller.Id)
@@ -71,7 +73,8 @@ namespace SabberStoneCore.Model
 					Store.Append(new ControlChangedFact(Seq,Turn,entity.Controller.Id,Active,entity.Id,moved.Incarnation,current.Incarnation,from,entity.Controller.Id,
 						actual?.Id??0,actual?.Controller?.Id??0,cast,_game.Resolution.Current.SequenceId));
 				}
-				_moving=oldEntity;_movedBoard=oldBoard;_otherBoardEntry--;
+				if(alreadyMoving) _movingBoards[entity.Id]=oldBoard;
+				else _movingBoards.Remove(entity.Id);
 			});
 		}
 		internal void BoardEntered(Minion e,bool summon=true)
@@ -79,9 +82,9 @@ namespace SabberStoneCore.Model
 			long incarnation=Store.NextIncarnation++;
 			var play=_playing==e.Id && _playBoardPending ? Store.Query.Plays().LastOrDefault(f=>f.EntityId==e.Id) : null;
 			if(play!=null) _playBoardPending=false;
-			var previous=_moving==e.Id?_movedBoard:null;
+			bool moving=_movingBoards.TryGetValue(e.Id,out var previous);
 			Store.SetBoard(e.Id,new HistoryBoardIdentity(incarnation,play?.PlayId??previous?.PlayId??0,play?.Turn??previous?.PlayedTurn??0));
-			if(summon && _otherBoardEntry==0)
+			if(summon && !moving)
             {
 				Store.Append(new MinionSummonedFact(Seq,Turn,e.Controller.Id,Active,e.Id,Store.Definition(e.Card),e.Card,Original(e),incarnation,play?.PlayId??0));
                 Actions.OldGodRules.RecordSummon(e);
@@ -91,7 +94,7 @@ namespace SabberStoneCore.Model
 		internal void BoardLeft(Minion e)
 		{
 			var board=Store.Board(e.Id);if(board==null) return;
-			if(_moving!=e.Id)
+			if(!_movingBoards.ContainsKey(e.Id))
 			{
 				var source=_executingSource;Store.Append(new MinionLeftPlayFact(Seq,Turn,e.Controller.Id,Active,e.Id,board.Incarnation,source?.Id??0,
 					source?.Controller?.Id??0,CastId(source as IPlayable),_game.Resolution.Current.SequenceId,HistoryBoardLeaveReason.Other));
@@ -101,7 +104,7 @@ namespace SabberStoneCore.Model
 		internal void Died(Minion e, int costAtDeath)
 		{
 			var board=Store.Board(e.Id) ?? throw new InvalidOperationException($"Missing history board-entry annotation: {e.Card.Id} entity={e.Id} zone={e.Zone?.Type} turn={Turn}.");
-			Store.Append(new MinionDiedFact(Seq,Turn,e.Controller.Id,Active,e.Id,Store.Definition(e.Card),e.Card,Original(e),board.Incarnation,board.PlayId,board.PlayedTurn,e.Card.Name=="Treant",costAtDeath,
+			Store.Append(new MinionDiedFact(Seq,Turn,e.Controller.Id,Active,e.Id,Store.Definition(e.Card),e.Card,Original(e),board.Incarnation,board.PlayId,board.PlayedTurn,e.Card.Name=="Treant",costAtDeath,e.HasDeathrattle,Actions.HeraldRules.SoldierFactor(e),
 				e.HistoryDeathSourceId,e.HistoryDeathSourceControllerId,e.PendingHistoryDeathCause,e.HistoryDeathCastId,e.HistoryDeathResolutionId,e.HistoryDeathDamageSequence));
 			Store.RemoveBoard(e.Id);e.ClearHistoryDeathCause();
 		}
@@ -117,6 +120,7 @@ namespace SabberStoneCore.Model
 				? HistoryHandEntryKind.Other : HistoryHandEntryKind.Generated;
 		internal void HandEntered(IPlayable e,Zone from=Zone.INVALID)
 		{
+            Actions.CardClassRules.RecordHandEntry(e);
             var kind = HandEntryKind(e);
 			Store.Append(new HandEnteredFact(Seq,Turn,e.Controller.Id,Active,e.Id,kind,_executingSource?.Id ?? 0,_handEntity==e.Id && _handFrom!=Zone.INVALID ? _handFrom : from));
 			RecordTransfer(e);

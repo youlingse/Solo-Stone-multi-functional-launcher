@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using SabberStoneCore.Enums;
 using SabberStoneCore.EffectSystem;
+using SabberStoneCore.Enchants;
 using SabberStoneCore.Kettle;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -68,6 +69,15 @@ namespace SabberStoneCore.Actions
             new Dictionary<int, Action<Enchantment, Minion>>();
         private static readonly List<(string First, string Second, string Result)> HandPairs =
             new List<(string, string, string)>();
+
+        private static readonly Dictionary<int, Action<Spell>> CustomRewards =
+            new Dictionary<int, Action<Spell>>();
+
+        public static void RegisterCustomReward(int dbfId, Action<Spell> reward) =>
+            CustomRewards[dbfId] = reward ?? throw new ArgumentNullException(nameof(reward));
+
+        public static bool ControlsQuest(Controller controller) =>
+            controller != null && (controller.SecretZone.Quest != null || controller.SecretZone.ModernQuests.Count > 0);
 
         public static void RegisterGroup(int wrapperDbfId, params string[] components)
         {
@@ -192,17 +202,14 @@ namespace SabberStoneCore.Actions
         public static bool CanInstall(Controller controller, Card card)
         {
             var zone = controller.SecretZone;
-            if (card[(GameTag)1192] != 0) return zone.OccupiedSecretSlots + (zone.Quest != null && !zone.ModernQuests.Any(q => q.Card[(GameTag)1192] != 0) ? 1 : 0) < 5
-                && !zone.ModernQuests.Any(q => q.Card.IsSameCardAs(card)) && !(zone.Quest != null && zone.Quest.Card.IsSameCardAs(card));
+            if (zone.IsFull) return false;
+            if (card[GameTag.SIDEQUEST] != 0) return !zone.HasSameCard(card);
             if (zone.Quest != null) return false;
-            if (zone.ModernQuests.Any(q => q.Card[(GameTag)1192] != 0) && zone.IsFull) return false;
-            if (zone.ModernQuests.Any(q => q.Card[(GameTag)1192] == 0))
-                return ComponentGroups.TryGetValue(card.AssetId, out int group) && !zone.IsFull
-                    && zone.ModernQuests.Where(q => q.Card[(GameTag)1192] == 0).All(q => !q.Card.IsSameCardAs(card)
+            if (zone.ModernQuests.Any(q => q.Card[GameTag.SIDEQUEST] == 0))
+                return ComponentGroups.TryGetValue(card.AssetId, out int group)
+                    && zone.ModernQuests.Where(q => q.Card[GameTag.SIDEQUEST] == 0).All(q => !q.Card.IsSameCardAs(card)
                         && ComponentGroups.TryGetValue(q.Card.AssetId, out int other) && other == group);
-            if (Groups.TryGetValue(card.AssetId, out var components)) return zone.FreeSpace >= components.Length;
-            // Legacy-only games retain their independent quest slot.
-            return !QuestDefinition.TryGet(card.AssetId, out _) || !zone.IsFull;
+            return !Groups.TryGetValue(card.AssetId, out var components) || zone.FreeSpace >= components.Length;
         }
 
         public static bool Install(Spell spell)
@@ -232,18 +239,21 @@ namespace SabberStoneCore.Actions
             return true;
         }
 
-        // Retail sends a quest's progress as a TRIGGER block at effectIndex 1 and its completion as a sibling TRIGGER
-        // block at effectIndex 0 with the QUEST or QUESTLINE trigger keyword; the client builds the
-        // quest-complete animation and the history tile from that second block (opposing_maestra, friendly_maestra and
+        // Most quests use effect 1 for progress and 0 for completion. Some cards list the two
+        // effects in reverse order. Completion is always a sibling TRIGGER with the QUEST or QUESTLINE keyword.
+        // The client builds the quest-complete animation and history tile from that second block (opposing_maestra, friendly_maestra and
         // transformed_on_board, builds 88998 and 39954).
         private static bool IsProgressBlock(PowerHistoryBlockStart block, Spell spell) =>
             block?.BlockType == BlockType.TRIGGER && block.Source == spell.Id && !block.TriggerKeyword.HasValue;
+
+        private static int ProgressEffectIndex(Spell spell) =>
+            QuestDefinition.TryGet(spell.Card.AssetId, out var definition) && definition.ProgressEffectFirst ? 0 : 1;
 
         internal static void MarkProgressBlock(Spell spell)
         {
             if (!spell.Game.History || spell.Zone != spell.Controller.SecretZone) return;
             var block = spell.Game.PowerHistory.CurrentBlock;
-            if (IsProgressBlock(block, spell)) block.EffectIndex = 1;
+            if (IsProgressBlock(block, spell)) block.EffectIndex = ProgressEffectIndex(spell);
         }
 
         internal static void BeginCompletionBlock(Spell spell)
@@ -251,9 +261,14 @@ namespace SabberStoneCore.Actions
             if (!spell.Game.History) return;
             var block = spell.Game.PowerHistory.CurrentBlock;
             if (!IsProgressBlock(block, spell)) return;
+            // Storm keeps its completion in the progress block. Its slot 0 opens the crafting screen.
+            if (spell.Card.Id == "TLC_EVENT_400") return;
             spell.Game.PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
-            spell.Game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.TRIGGER, spell.Id, "", -1, 0, effectIndex: 0,
-                triggerKeyword: spell.Card[QuestlineTag] != 0 ? (int)QuestlineTag : (int)GameTag.QUEST));
+            spell.Game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.TRIGGER, spell.Id, "", -1, 0,
+                effectIndex: 1 - ProgressEffectIndex(spell),
+                triggerKeyword: spell.Card[QuestlineTag] != 0 ? (int)QuestlineTag
+                    : spell.Card[(GameTag)1192] != 0 ? (int)GameTag.SIDEQUEST
+                    : (int)GameTag.QUEST));
         }
 
         public static bool Advance(Spell spell, int amount = 1)
@@ -269,7 +284,8 @@ namespace SabberStoneCore.Actions
             if (before >= total) return false;
             var block = spell.Game.PowerHistory?.CurrentBlock;
             bool ownBlock = spell.Game.History && !IsProgressBlock(block, spell);
-            if (ownBlock) spell.Game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.TRIGGER, spell.Id, "", -1, 0, effectIndex: 1));
+            if (ownBlock) spell.Game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.TRIGGER, spell.Id, "", -1, 0,
+                effectIndex: ProgressEffectIndex(spell)));
             try
             {
                 spell.QuestProgress = (int)Math.Min(total, (long)before + amount);
@@ -379,11 +395,15 @@ namespace SabberStoneCore.Actions
         {
             var controller = spell.Controller;
             if (spell.Card.Id == "TLC_EVENT_400") { CardSets.Client.BuildABeast.BeginStorm(spell); return; }
+            if (CustomRewards.TryGetValue(spell.Card.AssetId, out var customReward)) { customReward(spell); return; }
             var card = Cards.FromId(definition.RewardCardId);
             switch (definition.RewardKind)
             {
                 case QuestRewardKind.CardToHand:
                     GrantCardReward(controller, card.Id, spell.Id);
+                    break;
+                case QuestRewardKind.HeroPower:
+                    new Tasks.SimpleTasks.ReplaceHeroPower(card).Process(spell.Game, controller, spell, null);
                     break;
                 case QuestRewardKind.PlayerEffect:
                     AddPlayerEffect(controller, spell, card.Id);

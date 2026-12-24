@@ -70,6 +70,24 @@ namespace SabberStoneCore.Actions
 				switch (c.Choice.ChoiceAction)
 				{
 					case ChoiceAction.HAND:
+						if (g.IdEntityDic.TryGetValue(c.Choice.SourceId, out var handChoiceSource)
+							&& handChoiceSource.Card.Id == "VAN_DS1_184" && playable.Zone == c.SetasideZone)
+						{
+							// Classic Tracking already removed all the offers from the deck.
+							CompleteDraw(c, c.SetasideZone.Remove(playable));
+							break;
+						}
+						if (playable.Zone == c.DeckZone && handChoiceSource?.Card.Id == "DS1_184")
+						{
+							foreach (int id in c.Choice.Choices)
+							{
+								IPlayable rejected = g.IdEntityDic[id];
+								if (id != choice && rejected.Zone == c.DeckZone)
+									c.SetasideZone.Add(c.DeckZone.Remove(rejected));
+							}
+							Draw(c, playable);
+							break;
+						}
 						if (gifted && playable.Zone == c.DeckZone)
                         {
                             Draw(c, playable);
@@ -97,6 +115,12 @@ namespace SabberStoneCore.Actions
 						RemoveFromZone(c, playable);
 						if (c.Choice.HistoryOptionResolution) ResolveSpellOption(c, g, (Spell)playable);
 						else CastSpell.Invoke(c, g, playable as Spell, null, 0);
+						break;
+
+					case ChoiceAction.PUT_SECRET:
+						if (playable is Spell secret && secret.IsSecret && !c.SecretZone.IsFull &&
+							!c.SecretZone.HasSameCard(secret.Card) && RemoveFromZone(c, secret))
+							ComplexTask.PlaceSecret(secret);
 						break;
 
 					case ChoiceAction.SPELL_RANDOM:
@@ -192,12 +216,17 @@ namespace SabberStoneCore.Actions
 								!g.Logging ? "" : $"{c.Hero} power replaced by {playable}");
 
 							c.SetasideZone.Add(c.Hero.HeroPower);
+							playable[GameTag.ZONE] = (int)Zone.PLAY;
 							c.Hero.HeroPower = (HeroPower) playable;
+							BasicHeroPowerRules.EnrollPowerAuras(c, c.Hero.HeroPower);
 						}
 						break;
 
 					case ChoiceAction.STACK:
 						c.Choice.AddToStack(choice);
+						break;
+					case ChoiceAction.RUN_PASSIVE:
+						StartOfGameRules.ApplyChosenPassive(playable);
 						break;
 					case ChoiceAction.KAZAKUS:
 						//c.Choice.Choices.Where(p => p != choice).ToList().ForEach(p =>
@@ -230,25 +259,20 @@ namespace SabberStoneCore.Actions
 						break;
 
 					case ChoiceAction.BUILDABEAST:
-						//if (c.Choice.ChoiceQueue.Count == 0)
-						if (c.Choice.NextChoice == null)
-						{
-							Card firstCard = g.IdEntityDic[c.Choice.LastChoice].Card.Clone();
-							Card secondCard = playable.Card;
-							Card zombeastCard = Card.CreateZombeastCard(in firstCard, in secondCard, g.History, g.IdEntityDic[c.Choice.SourceId].Card.Id == "TLC_EVENT_400");
-
-							bool storm = g.IdEntityDic[c.Choice.SourceId].Card.Id == "TLC_EVENT_400";
-                            IPlayable zombeast = storm ? Entity.FromCard(c, zombeastCard, new EntityData { [GameTag.ZONE] = (int)Zone.HAND,
-                                [GameTag.CREATOR] = c.Choice.SourceId, [GameTag.DISPLAYED_CREATOR] = c.Choice.SourceId }) : Entity.FromCard(in c, in zombeastCard);
-                            if (storm) CostRules.AddModifier((Playable)zombeast, EffectOperator.SUB, 3);
-							zombeast[GameTag.DISPLAYED_CREATOR] = playable[GameTag.DISPLAYED_CREATOR];
-
-							AddHandPhase.Invoke(c, zombeast);
-							break;
-						}
-						else
-							break;
-
+					{
+						if (c.Choice.LastChoice == 0) break;
+						int sourceId = c.Choice.SourceId;
+						bool storm = g.IdEntityDic[sourceId].Card.Id == "TLC_EVENT_400";
+						Card zombeastCard = Card.CreateZombeastCard(g.IdEntityDic[c.Choice.LastChoice].Card, playable.Card, storm);
+						var zombeast = storm
+							? Entity.FromCard(c, zombeastCard, new EntityData { [GameTag.ZONE] = (int)Zone.HAND,
+								[GameTag.CREATOR] = sourceId, [GameTag.DISPLAYED_CREATOR] = sourceId })
+							: Entity.FromCard(c, zombeastCard);
+						if (storm) CostRules.AddModifier((Playable)zombeast, EffectOperator.SUB, 3);
+						else zombeast[GameTag.DISPLAYED_CREATOR] = playable[GameTag.DISPLAYED_CREATOR];
+						AddHandPhase.Invoke(c, zombeast);
+						break;
+					}
 
 					default:
 						throw new NotImplementedException();
@@ -301,7 +325,8 @@ namespace SabberStoneCore.Actions
 				}
 
                 AutoPlayRules.DrainDiscover(c);
-                DiscoverRealRules.DrainMaps(c);
+                // An automatic spell temporarily hides the outer choice. Let the player's answer drain its Map.
+                if (c[AutomaticDecisionTag] == 0) DiscoverRealRules.DrainMaps(c);
 				return true;
 			};
 
@@ -329,11 +354,15 @@ namespace SabberStoneCore.Actions
 						if (c.Game.History)
 							c.Game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.TRIGGER, c.Id, "", 6, 0, effectIndex: -1));
 
+						// Retail deals every replacement first, from a deck without the cards being replaced, and only then
+						// shuffles those cards back: a replacement is never the very card thrown away (another copy can
+						// still come). Shuffling each card back before the next replacement let it be redrawn.
 						var mulliganList = c.HandZone.Where(p => !choices.Contains(p.Id) && !p.Card.Id.Equals("GAME_005")).ToList();
-						mulliganList.ForEach(p =>
+						var returned = new List<IPlayable>(mulliganList.Count);
+						foreach (IPlayable p in mulliganList)
 						{
-							// only excluded Start of Game sources left: nothing to deal, the card stays
-							if (StartOfGameRules.OpeningBlocked(c)) return;
+							// only excluded Start of Game sources (or nothing) left: nothing to deal, the card stays
+							if (c.DeckZone.IsEmpty || StartOfGameRules.OpeningBlocked(c)) continue;
 
 							// drawing a new one
 							IPlayable playable = c.DeckZone.Remove(StartOfGameRules.OpeningPick(c) ?? c.DeckZone.TopCard);
@@ -343,10 +372,16 @@ namespace SabberStoneCore.Actions
 								c.HandZone.Swap(p, playable);
 							}
 
-							// removing old one
+							// removing old one; it goes back into the deck after the last replacement
 							RemoveFromZone(c, p);
+                            // Hand removal clears numeric cost modifiers. The physical run card keeps its saved costs.
+                            foreach (var effect in RunDeckRules.CostUpgradesOf(c, p))
+                                effect.ApplyTo(p);
+							if (c.Game.LegacyMulliganOrder) ShuffleIntoDeck(c, null, p);
+							else returned.Add(p);
+						}
+						foreach (IPlayable p in returned)
 							ShuffleIntoDeck(c, null, p);
-						});
 
 						if (c.Game.History)
 							c.Game.PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
@@ -381,8 +416,9 @@ namespace SabberStoneCore.Actions
 					Choices = choices,
 					SourceId = source.Id
 				};
-				// Modern Tracking uses real deck entities; its frozen legacy recipe is not Discover.
-				if (type == ChoiceType.GENERAL && action == ChoiceAction.STACK && source.Card.AssetId == 69545)
+				// Modern Tracking (base and Core) uses real deck entities; the Classic and frozen legacy HAND choices are not Discover.
+				if (type == ChoiceType.GENERAL && action == ChoiceAction.STACK &&
+					source.Card.Id is "DS1_184" or "CORE_DS1_184")
 					c.Game.Facts.MarkDiscover(c.Choice);
 				return true;
 			};

@@ -73,6 +73,9 @@ namespace SabberStoneCore.Model.Entities
 					case EffectOperator.SET:
 						_cachedValue = value;
 						break;
+					case EffectOperator.SUB_TO_ONE:
+						_toBeUpdated = true;
+						break;
 				}
 			}
 
@@ -92,6 +95,7 @@ namespace SabberStoneCore.Model.Entities
 			}
 
             internal bool HasAuraEffects => _costEffects.Count != 0;
+            private bool HasCostCap => _costEffects.Exists(e => e.Operator == EffectOperator.CAP);
 
             internal void HashAuras(StringBuilder hash)
             {
@@ -132,6 +136,7 @@ namespace SabberStoneCore.Model.Entities
 			public void AddCostEnchantment(EffectOperator @operator, int value)
 			{
                 if (_cachedValue == int.MaxValue || _cachedValue == int.MinValue) _toBeUpdated = true;
+                if (_costEffects.Exists(e => e.Operator == EffectOperator.SUB_TO_ONE)) QueueUpdate();
                 if (TransformBaseCost.HasValue)
                     TransformBaseCost = @operator switch
                     {
@@ -162,7 +167,7 @@ namespace SabberStoneCore.Model.Entities
 			public int GetCost(int c)
 			{
 				// A retained transform's scalar already includes its auras; replay from the signed pre-aura input.
-				int cost = _toBeUpdated ? GetCostInternal(TransformBaseCost ?? c) : _cachedValue;
+				int cost = _toBeUpdated || HasCostCap ? GetCostInternal(TransformBaseCost ?? c) : _cachedValue;
 
 				return cost > 0 ? cost : 0;
 			}
@@ -176,7 +181,8 @@ namespace SabberStoneCore.Model.Entities
             {
                 TransformBaseCost = null;
                 // Preserve legacy aura/adaptive cache arithmetic; permanent-only managers track the scalar.
-                if (_costEffects.Count == 0 && _adaptiveCostEffect == null) QueueUpdate();
+                if (_costEffects.Count == 0 && _adaptiveCostEffect == null ||
+                    _costEffects.Exists(e => e.Operator == EffectOperator.SUB_TO_ONE)) QueueUpdate();
             }
 
             internal void ResetEnchantments()
@@ -191,7 +197,7 @@ namespace SabberStoneCore.Model.Entities
 			/// </summary>
 			/// <param name="newCardCost"></param>
 			/// <returns></returns>
-			internal int EntityChanged(int newCardCost)
+			internal int EntityChanged(int newCardCost, int? explicitCost)
 			{
 				for (int i = 0; i < _costEnchantments.Count; i++)
 				{
@@ -210,6 +216,7 @@ namespace SabberStoneCore.Model.Entities
 					}
 				}
 
+                newCardCost = explicitCost ?? newCardCost;
                 // Retained transforms store an aura-inclusive legacy scalar; overlays need the signed input.
                 TransformBaseCost = newCardCost;
 				newCardCost = GetCostInternal(newCardCost);
@@ -230,6 +237,7 @@ namespace SabberStoneCore.Model.Entities
 
 				// 2. Apply cost aura effects next. (e.g. Naga Sea Witch, Sorcerer's Apprentice)
 				long wide = c;
+				int cap = int.MaxValue;
 				var effects = _costEffects;
 				for (int i = 0; includeAuras && i < effects.Count; i++)
 				{
@@ -242,16 +250,22 @@ namespace SabberStoneCore.Model.Entities
 						case EffectOperator.SUB:
 							wide -= e.Value;
 							break;
+						case EffectOperator.SUB_TO_ONE:
+							if (wide > 0) wide = Math.Max(1L, wide - e.Value);
+							break;
 						case EffectOperator.SET:
 							wide = e.Value;
+							break;
+						case EffectOperator.CAP:
+							cap = Math.Min(cap, e.Value);
 							break;
 						default:
 							throw new ArgumentOutOfRangeException();
 					}
 				}
 
-				// 3. Lastly apply Adaptive Cost Effect (e.g. Giants)
-				c = AttributeArithmetic.Clamp(wide);
+				// Finish the external aura layer before applying the card's adaptive cost (e.g. Giants).
+				c = AttributeArithmetic.Clamp(Math.Min(wide, cap));
 				c = GeneratedDefinitionRules.ApplyAdaptive(_adaptiveCostEffect, c);
 
                 // Overlay evaluation must not overwrite HEAD's permanent cache (notably SET auras).
@@ -272,6 +286,8 @@ namespace SabberStoneCore.Model.Entities
 
 		internal CostManager _costManager;
 		internal int? _modifiedCost;
+        // Reading Cost can cache the printed cost, even before a setter assigns the same value.
+        internal int? _explicitCost;
         internal EntityCostState _costOverlay;
 
         internal int NumericCost
@@ -301,11 +317,17 @@ namespace SabberStoneCore.Model.Entities
         {
             if (persistent) { InfinityRules.RecordCost(this, EffectOperator.SET, value); CostRules.RememberScalarSet(this, value); }
             _modifiedCost = value;
+            if (persistent) _explicitCost = value;
             _costManager?.ScalarChanged();
             if (persistent && CostRules.HasManaNumbers(this))
                 CostRules.Manager(this).AddCostEnchantment(EffectOperator.SET, value);
             if (Card.Shatter != null) _costManager?.QueueUpdate();
             if (_history) Game.PowerHistory.Add(PowerHistoryBuilder.TagChange(Id, GameTag.COST, Cost));
+        }
+
+        internal void RebaseTransformedCost(int printedCost)
+        {
+            _modifiedCost = _costManager?.EntityChanged(printedCost, _explicitCost) ?? _explicitCost;
         }
 
 		internal void ResetCost()
@@ -317,6 +339,7 @@ namespace SabberStoneCore.Model.Entities
             CostRules.ClearScalarAuraMemory(this);
 			_costManager = null;
 			_modifiedCost = null;
+            _explicitCost = null;
 			if (OngoingEffect is AdaptiveCostEffect ace)
 				ace.Remove();
             else if (Card.Id == "CATA_470t1" && Zone?.Type == Enums.Zone.HAND && OngoingEffect is MultiAura combined)

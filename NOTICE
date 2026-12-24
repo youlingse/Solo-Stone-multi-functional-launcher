@@ -22,7 +22,9 @@ LICENSE-ADDITIONAL-PERMISSION.md. It does not apply to files in section 2.
 
 Our documentation (README.md, AGENTS.md, docs/INSTALL.md, docs/BUILDING.md, docs/TESTING.md, docs/GIT.md,
 .github/SECURITY.md, .github/CONTRIBUTING.md and this file) and our own data files are licensed under CC BY 4.0
-(LICENSES/CC-BY-4.0.txt). The card data files (section 5) are not.
+(LICENSES/CC-BY-4.0.txt). This grant excludes card data (section 5), the Dalaran Heist files described in
+section 2, and the Tombs pool, boss deck and loot bundle lists under data/adventure/uldum*. The Tombs lists
+identify their public Hearthstone Wiki sources in their headers and source fields.
 
 
 One file inside our own tests is not ours: tests/shared/MiniJSON.cs is MiniJSON, a JSON reader and writer by Calvin
@@ -62,6 +64,20 @@ copyright header.
 
 Files inside engine/ that we added are not covered by the additional permission (see section 1).
 
+The Dalaran Heist adventure (the data/adventure/ encounter scripts and run data, and the parts of the engine and
+plugin that drive it) adapts work from OpenHS Server, a Hearthstone server project.
+
+  Project:     https://github.com/Renovice/OpenHS-Server
+  Copyright:   Renovice and OpenHS Server contributors
+  Licence:     GNU Affero General Public License version 3 (or later). The licence text is in LICENSE.
+  Taken from:  commit 7e41397fe54a27bdf2471c41787e545d92ec59f9 (2026-11-14), specifically Server/data/heist/
+               (boss-pools.json, treasures.json, boss-decks.json and loot-pools.json), from which
+               data/adventure/heist-pools.txt, data/adventure/heist/boss-decks.json and
+               data/adventure/heist/loot-bundles.json were adapted.
+
+SoloStone contributors adapted the encounter scripts and run data to SoloStone's offline rules engine, run saves
+and encounter handling; the adaptations are licensed like the rest of our own files (see section 1).
+
 Inherited notices inside the engine:
   - engine/SabberStoneCore/src/Config/DeckSerializer.cs comes from HearthDb (https://github.com/HearthSim/HearthDb),
     MIT licence, Copyright (c) 2016 HearthSim. The licence text is in that file's header; the same wording is in
@@ -90,6 +106,30 @@ System.Reflection.Metadata 8.0.1
 
 Inno Setup 6.4.3 builds the installer. The installer contains Inno Setup's setup program, which its licence lets
 us distribute. https://jrsoftware.org/isinfo.php
+
+The Linux download (SoloStone-linux-<version>.tar.gz) has a launcher of its own (solostone) and ships these:
+
+.NET runtime 10.0
+  The Linux launcher is self-contained: the .NET runtime and its libraries are inside the solostone file, so
+  players need no .NET installed.
+  Licence: MIT.  Copyright (c) .NET Foundation and Contributors.  https://github.com/dotnet/runtime
+
+DXVK 3.1.1  (dxvk\d3d11.dll, dxvk\dxgi.dll)
+  Runs the game's Direct3D 11 graphics on Vulkan under Wine. The Linux launcher copies the two files into its own
+  Wine prefix. From dxvk-3.1.1.tar.gz, hash-checked against installer/linux-inputs.json.
+  Copyright (c) 2017 Philip Rebohle, (c) 2019 Joshua Ashton, (c) 2019 Robin Kertels, (c) 2023 Jeffrey Ellison.
+  Licence: zlib/libpng (LICENSES/Zlib.txt).  https://github.com/doitsujin/dxvk/blob/v3.1.1/LICENSE
+  Source and release: https://github.com/doitsujin/dxvk/releases/tag/v3.1.1
+
+LegacyRuntime font  (fonts\LegacyRuntime.ttf)
+  Gives the mod's on-screen labels their text under Wine. The Linux launcher copies it into its own Wine prefix.
+  It is Liberation Sans Regular 2.1.5 (LiberationSans-Regular.ttf from liberation-fonts-ttf-2.1.5.tar.gz, hash-checked
+  against installer/linux-inputs.json), modified: installer/package_linux.py renames the font LegacyRuntime and drops
+  the trademark line, as the licence requires of a modified version. The glyphs are unchanged.
+  Digitized data copyright (c) 2010 Google Corporation, with Reserved Font Arimo, Tinos and Cousine.
+  Copyright (c) 2012 Red Hat, Inc., with Reserved Font Name Liberation.
+  Licence: SIL Open Font License 1.1 (LICENSES/OFL-1.1.txt).  https://github.com/liberationfonts/liberation-fonts/blob/2.1.5/LICENSE
+  Source and release: https://github.com/liberationfonts/liberation-fonts/releases/tag/2.1.5
 
 The mod loader, Harmony and the Mono class libraries are added to your own copy of Hearthstone. The entries for
 them are in section 4.

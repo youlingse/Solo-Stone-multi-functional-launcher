@@ -12,7 +12,7 @@ internal static class NativeShopLedgerTests
         var offeredIds = NativeShopPurchase.Products.Select(p => p.Id).OrderBy(id => id, StringComparer.Ordinal).ToArray();
         var expectedIds = LocalShop.Default.Products.Where(p => !p.verify && !LocalShop.Default.Withheld(p)).Select(p => p.Id).OrderBy(id => id, StringComparer.Ordinal).ToArray();
         check(offeredIds.SequenceEqual(expectedIds) && !NativeShopPurchase.Products.Any(p => p.verify)
-            && NativeShopPurchase.Products.Count(p => p.Kind == "Pack") == 6
+            && NativeShopPurchase.Products.Count(p => p.Kind == "Pack") == FairPackRules.PackTypes.Count
             && LocalShop.Default.Products.Where(p => (p.Kind is "Pack" or "Recipe" or "Deck") && !LocalShop.Default.Withheld(p)).All(p => !p.verify && offeredIds.Contains(p.Id)),
             "native shop offers exactly the non-pending products (verified packs/recipes/decks plus admitted cosmetics)");
         foreach (var pending in LocalShop.Default.Products.Where(p => p.verify))
@@ -33,7 +33,7 @@ internal static class NativeShopLedgerTests
         check(products.Select(NativeShopPurchase.PmtId).Distinct().Count() == products.Count, "all PMT ids unique");
         foreach (var product in products) {
             long expected = product.Kind switch {
-                "Pack" => product.PackType == "STANDARD" ? 1900000001 : 1900000000L + FairPackRules.NativeBoosterId(product.PackType),
+                "Pack" => product.PackType == "STANDARD" ? 1900000001 : product.PackType == "CLASSIC" ? 1900000713 : 1900000000L + FairPackRules.NativeBoosterId(product.PackType),
                 "CardBack" => 1910000000L + product.CardBack.Value,
                 "Coin" => 1980000000L + product.Coin.Value,
                 "HeroSkin" => 1920000000L + GameUtils.TranslateCardIdToDbId(product.HeroSkin),
@@ -47,7 +47,7 @@ internal static class NativeShopLedgerTests
         check(NativeShopPurchase.MaxDeckNativeId == LocalShop.MaxDeckNativeId, "native PMT deck range matches catalogue NativeId bound");
         // Test control's product allowlist is NativeShopPurchase.IsLocalPmtId: every offered kind must fall inside it.
         check(products.Select(p => p.Kind).Distinct().Count() == 9 && products.All(p => NativeShopPurchase.IsLocalPmtId(NativeShopPurchase.PmtId(p))), "every offer inside the reserved PMT ranges");
-        foreach (long outside in new[] { 1900000000L, 1901000000L, 1910000000L, 1920000000L, 1930000000L, 1930000129L, 1940000000L, 1940000129L, 1950000000L, 1950001000L, 1960000000L, 1960200000L, 1899999999L })
+        foreach (long outside in new[] { 1900000000L, 1901000000L, 1910000000L, 1920000000L, 1930000000L, 1930000142L, 1940000000L, 1940000142L, 1950000000L, 1950001000L, 1960000000L, 1960200000L, 1899999999L })
             check(!NativeShopPurchase.IsLocalPmtId(outside), "PMT outside reserved ranges " + outside);
         var badHero = products.First(p => p.Kind == "HeroSkin");
         GameUtils.MissingTranslations.Add(badHero.HeroSkin);
@@ -59,11 +59,11 @@ internal static class NativeShopLedgerTests
         NativeShopPurchase.Seed(null, excluded.Add);
         NativeShopPurchase.Seed(p => p.Kind != "Pack", excluded.Add);
         var noPacks = NativeBundleHarness.BuildSections();
-        check(noPacks[0].InternalName == "decks_1" && !noPacks.Any(s => s.InternalName == "cards" || s.InternalName == "packs"), "omitted packs omit Cards category");
-        foreach (string category in new[] { "decks_1", "decks_2" }) {
+        check(noPacks[0].InternalName == "standard" && !noPacks.Any(s => s.InternalName.EndsWith("_packs", StringComparison.Ordinal)), "omitted packs omit pack subtabs");
+        foreach (string category in new[] { "standard", "wild", "classic" }) {
             var subs = noPacks.SkipWhile(s => s.InternalName != category).Skip(1).TakeWhile(s => !s.Attributes.ContainsKey("tab_id"))
                 .Where(s => s.Attributes.ContainsKey("subtab_id")).ToArray();
-            check(subs.Select(s => int.Parse(s.Attributes["tab_order"])).SequenceEqual(Enumerable.Range(0, subs.Length)), "omitted packs leave contiguous class subtab order");
+            check(subs.Select(s => int.Parse(s.Attributes["tab_order"])).SequenceEqual(Enumerable.Range(0, subs.Length)), "omitted packs leave contiguous format subtab order");
         }
         NativeShopPurchase.Seed(null, excluded.Add);
         var skins = NativeShopPurchase.Products.Where(p => p.Kind == "HeroSkin").ToArray();
@@ -173,13 +173,23 @@ internal static class NativeShopLedgerTests
             foreach (var row in rows.Cast<JsonNode>().Where(p => (string)p["Kind"] == "HeroSkin" && (string)p["Class"] != "HERO_08")) row["verify"] = true;
             LocalShop.TestOverride = Load(root, previous.Library);
             var sections = NativeBundleHarness.BuildSections();
-            check(sections.Count(s => s.InternalName.StartsWith("local-skins-")) == 1
-                && sections.Single(s => s.InternalName.StartsWith("local-skins-")).Label == "Mage", "empty hero classes omitted");
+            var skinSections = sections.Where(s => s.InternalName.StartsWith("local-skins-")).ToArray();
+            check(skinSections.Length > 0 && skinSections.All(s => s.Label == "Mage"), "empty hero classes omitted");
         }
         finally { LocalShop.TestOverride = previous; }
     }
     private static void DeckRecords(Action<bool, string> check, Action<Action, string> reject)
     {
+        // Visiting Play first must not add a fourth recipe to any of the nine Classic classes.
+        var installed = Enumerable.Range(1, 27).ToArray();
+        var loaners = Enumerable.Range(NativeUIProjection.FirstStarterTemplateId
+            + NativeUIProjection.PlayerLoanerCapacity, LocalDecks.ClassicHeroes.Count).ToArray();
+        foreach (var shown in new[] { loaners, loaners.Where((_, index) => index % 2 == 0).ToArray() })
+        {
+            var catalog = installed.Concat(shown).Append(NativeShopDecks.FirstId + 1);
+            check(catalog.Where(NativeShopDecks.IsInstalledTemplate).SequenceEqual(installed),
+                "Classic template catalog excludes loaners and synthetic shop rows after Play");
+        }
         var all = new List<NativeShopDecks.Row>();
         foreach (var product in NativeShopPurchase.Products.Where(p => p.Kind == "Recipe" || p.Kind == "Deck")) {
             var recipe = LocalShop.Default.Recipe(product.RecipeId);
@@ -193,7 +203,7 @@ internal static class NativeShopLedgerTests
             var template = rows.Single(r => r.Table == "DeckTemplate");
             check((int)template.Values["CLASS_ID"] == (int)LocalDecks.HeroClass(recipe.Hero)
                 && (int)template.Values["HERO_CARD_ID"] == GameUtils.TranslateCardIdToDbId(recipe.Hero)
-                && (int)template.Values["FORMAT_TYPE"] == 2, "template class/hero/Standard");
+                && (int)template.Values["FORMAT_TYPE"] == (recipe.IsClassic ? 3 : recipe.IsWild ? 1 : 2), "template class/hero/format");
             check(rows.Count(r => r.Table == "SideboardCard") == recipe.Sideboards.Sum(b => b.Cards.Sum(c => c.Count)), "sideboard copies preserved");
             // Page headers identify the offer kind and the researched recipe label.
             var deckRow = rows.Single(r => r.Table == "Deck");
@@ -258,11 +268,11 @@ internal static class NativeShopLedgerTests
         }
         foreach (string kind in new[] { "Recipe", "Deck" }) {
             long prefix = kind == "Recipe" ? 1930000000L : 1940000000L;
-            var product = new LocalShopProduct { Kind = kind, NativeId = 128, RecipeId = recipes[0].Id };
-            check(NativeShopPurchase.IsLocalPmtId(prefix + 128) && NativeShopPurchase.PmtId(product) == prefix + 128
-                && !NativeShopPurchase.IsLocalPmtId(prefix + 129), kind + ": NativeId 128 local, 129 outside PMT range");
-            product.NativeId = 129;
-            reject(() => NativeShopPurchase.PmtId(product), kind + ": NativeId 129 cannot generate a local PMT");
+            var product = new LocalShopProduct { Kind = kind, NativeId = LocalShop.MaxDeckNativeId, RecipeId = recipes[0].Id };
+            check(NativeShopPurchase.IsLocalPmtId(prefix + LocalShop.MaxDeckNativeId) && NativeShopPurchase.PmtId(product) == prefix + LocalShop.MaxDeckNativeId
+                && !NativeShopPurchase.IsLocalPmtId(prefix + LocalShop.MaxDeckNativeId + 1), kind + ": NativeId bound local, bound+1 outside PMT range");
+            product.NativeId = LocalShop.MaxDeckNativeId + 1;
+            reject(() => NativeShopPurchase.PmtId(product), kind + ": NativeId above the bound cannot generate a local PMT");
         }
     }
     private static void PriceChanges(Action<bool, string> check, Action<Action, string> reject, Func<string, int, string> fresh)

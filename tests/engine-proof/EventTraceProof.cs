@@ -45,14 +45,18 @@ internal static class EventTraceProof
 
     private static Game Create(long seed)
     {
-        string[] cards = { "EX1_007", "NEW1_019", "NEW1_020", "EX1_044", "CS2_122",
-            "CS2_024", "EX1_277", "EX1_096", "CS2_029", "CS2_182" };
+        // The recorded callback order and history use the pre-buff Acolyte.
+        var acolyte = Cards.FromId("EX1_007").Clone();
+        acolyte.SetPrintedStats(1, 3);
+        var cards = new[] { acolyte }.Concat(new[] { "NEW1_019", "NEW1_020", "EX1_044", "CS2_122",
+            "CS2_024", "EX1_277", "EX1_096", "CS2_029", "CS2_182" }.Select(Cards.FromId)).ToArray();
         return new Game(new GameConfig {
             RandomSeed = seed, StartPlayer = -1, Shuffle = true, SkipMulligan = true,
             Logging = false, History = true, FormatType = FormatType.FT_WILD,
+            LegacyChoiceResolution = true, // Replay the frozen callback trace with historical terminal steps.
             Player1HeroClass = CardClass.MAGE, Player2HeroClass = CardClass.MAGE,
-            Player1Deck = Enumerable.Range(0, 30).Select(i => Cards.FromId(cards[i % cards.Length])).ToList(),
-            Player2Deck = Enumerable.Range(0, 30).Select(i => Cards.FromId(cards[(i + 3) % cards.Length])).ToList()
+            Player1Deck = Enumerable.Range(0, 30).Select(i => cards[i % cards.Length]).ToList(),
+            Player2Deck = Enumerable.Range(0, 30).Select(i => cards[(i + 3) % cards.Length]).ToList()
         });
     }
 
@@ -88,7 +92,8 @@ internal static class EventTraceProof
         steps = 0;
         while (clone.State != State.COMPLETE && steps++ < 2000) Advance(clone, policy);
         Check(clone.State == State.COMPLETE, "trace clone terminates");
-        string history = $"history={Canonical.Sha(Canonical.Trace(game))}\nclone={Canonical.Sha(Canonical.Trace(clone))}\n";
+        string RecordedTrace(Game value) => Canonical.History(value) + "--- FINAL STATE ---\n" + Canonical.RecordedState(value);
+        string history = $"history={Canonical.Sha(RecordedTrace(game))}\nclone={Canonical.Sha(RecordedTrace(clone))}\n";
         return trace ? string.Join('\n', recorder.Lines) + "\n--- CLONE ---\n" +
             string.Join('\n', cloneRecorder.Lines) + "\n" + history : history;
     }

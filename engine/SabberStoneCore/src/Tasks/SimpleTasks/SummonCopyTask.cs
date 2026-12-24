@@ -13,6 +13,7 @@
 #endregion
 using System.Collections.Generic;
 using SabberStoneCore.Actions;
+using SabberStoneCore.Auras;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -104,7 +105,12 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 						});
 
                     PayloadRules.MarkCopy(entities[i], minion);
-                    if (entities[i].Zone?.Type == Zone.GRAVEYARD) PayloadRules.CopyState(entities[i],minion,resummon: true);
+                    if (entities[i].Zone?.Type == Zone.GRAVEYARD)
+                    {
+                        PayloadRules.CopyState(entities[i],minion,resummon: true);
+                        // #192: a resummoned Soldier keeps the tier it died at, never the controller's current one.
+                        HeraldRules.PreserveTier(entities[i], minion);
+                    }
 					Generic.SummonBlock.Invoke(game, minion,
 						SummonTask.GetPosition(in source, _side, stack?.Number ?? 0, ref alternateCount),
 						source);
@@ -120,6 +126,9 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 					var minion = (Minion)entities[i];
 
 					var tags = new EntityData((EntityData)minion.NativeTags);
+                    RunDeckRules.StripSlot(tags);
+					// Board entry grants and tracks the copy's own Rush restriction.
+					tags.Remove(GameTag.ATTACKABLE_BY_RUSH);
 					// Clear inherited exhaustion only when board entry leaves the new copy ready.
 					if (minion[GameTag.EXHAUSTED] != 0 &&
 					    (controller != game.CurrentPlayer || minion.HasCharge || minion.IsRush))
@@ -148,11 +157,12 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 							game.OneTurnEffects.Add((copy.Id, effect));
 					}
 
+                    var enrage = minion.OngoingEffect as EnrageEffect;
 					if (minion.AppliedEnchantments != null)
 						foreach (Enchantment e in minion.AppliedEnchantments)
 						{
-                            if (DormantRules.IsHelper(e)) continue;
-							Enchantment instance = Enchantment.CopyAttachment(controller, copy, copy, e);
+                            if (DormantRules.IsHelper(e) || enrage?.OwnsAttachment(e) == true) continue;
+							Enchantment instance = Enchantment.CopyAttachment(controller, copy, copy, e, copyControlLease: true);
 							if (e[GameTag.TAG_SCRIPT_DATA_NUM_1] > 0)
 							{
 								instance[GameTag.TAG_SCRIPT_DATA_NUM_1] = e[GameTag.TAG_SCRIPT_DATA_NUM_1];
@@ -172,6 +182,16 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 
                     OldGodRules.CopyState(minion,copy);
 					PayloadRules.CopyState(minion, copy);
+                    // A board-copied Herald Soldier keeps its scaled Cost: ConfigureSummon wrote it as a non-persistent
+                    // scalar no copied enchantment re-applies. CopyableScalar carries any further explicit scalar cost
+                    // unchanged, so the scaled base never clobbers it.
+                    if (HeraldRules.IsSoldier(minion.Card) && minion[HeraldRules.RealizedFactor] > 1
+                        && !CostRules.HasManaNumbers(minion) && CostRules.CopyableScalar(minion) is int scaledCost)
+                        copy.SetCostValue(scaledCost, persistent: false);
+
+					if (enrage?.HasRealizedSelfBonus == true)
+						foreach (var effect in enrage.EnchantmentCard.Power.Enchant.Effects)
+							effect.RemoveFrom(copy);
 
 					// Copied attributes and enchantments must exist before AFTER_SUMMON runs.
 					Generic.SummonBlock.Invoke(game, copy, zonePosition, source);

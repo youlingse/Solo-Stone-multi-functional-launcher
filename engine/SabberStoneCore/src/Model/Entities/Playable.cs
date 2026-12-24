@@ -273,6 +273,7 @@ namespace SabberStoneCore.Model.Entities
 			_zonePosition = playable._zonePosition;
 
 			_modifiedCost = playable._modifiedCost;
+            _explicitCost = playable._explicitCost;
 			_costManager = playable._costManager?.Clone();
             _costOverlay = playable._costOverlay?.Clone();
 		}
@@ -322,9 +323,11 @@ namespace SabberStoneCore.Model.Entities
 		{
 
             using var historyActivation = Game.Facts.Activation(this,activation,source,out var historyCast);
+			if (activation == PowerActivation.POWER && Game.LegacyChoiceResolution && (source ?? this).Card.Id == "TRL_343") return;
 			if (ChooseOne)
 			{
 				if (Actions.Generic.UsesChooseBoth(this)
+				    && Card.Id != "TRL_343"	// TRL_343et1 combines all four forms
 				    && !Card.Id.Equals("EX1_165")	// OG_044a, using choose one 0 option
 				    && !Card.Id.Equals("BRM_010")	// OG_044b, using choose one 0 option
 				    && !Card.Id.Equals("AT_042")	// OG_044c, using choose one 0 option
@@ -374,7 +377,9 @@ namespace SabberStoneCore.Model.Entities
                     deathId: activation == PowerActivation.DEATHRATTLE ? (fromDeath ? Id : -Id) : 0, historyCast: historyCast,
                     triggerKeyword: activation == PowerActivation.DEATHRATTLE ? (int)GameTag.DEATHRATTLE : (int?)null,
                     subOption: activation != PowerActivation.DEATHRATTLE && source.ChooseOne && source.ChooseOnePlayables != null
-                        ? Array.IndexOf(source.ChooseOnePlayables, this) : -1);
+                        ? Array.IndexOf(source.ChooseOnePlayables, this) : -1,
+                    // Shudderwock owns the action and its targets, while the copied Battlecry owns the FX.
+                    replayEffect: activation == PowerActivation.POWER && source.Card.Id == "GIL_820" && source != this ? Card : null);
 			}
 			else
 				Game.TaskQueue.Enqueue(in task, Controller, this, target,
@@ -519,7 +524,7 @@ namespace SabberStoneCore.Model.Entities
 									}
 								case PlayReq.REQ_MINIMUM_ENEMY_MINIONS:
 									{
-										if (Controller.Opponent.BoardZone.Count < param)
+										if (Controller.Opponent.BoardZone.CountInteractable() < param)
 										{
 											Game.Log(LogLevel.VERBOSE, BlockType.PLAY, "Playable", !Game.Logging ? "" : $"Need at least {param} enemy minions to play this card.");
 											return false;
@@ -536,26 +541,12 @@ namespace SabberStoneCore.Model.Entities
 										break;
 									}
 								case PlayReq.REQ_STEADY_SHOT:
-									{
-										if (!Controller.Hero.HeroPower.Card.Id.Equals("DS1h_292"))
-										{
-											Game.Log(LogLevel.VERBOSE, BlockType.PLAY, "Playable", !Game.Logging ? "" : $"Need steady shoot to be used.");
-											return false;
-										}
-										break;
-									}
-
-								case PlayReq.REQ_FRIENDLY_MINION_DIED_THIS_GAME:
-									{
-										if (!Controller.GraveyardZone.Any(p => p is Minion && p.ToBeDestroyed))
-										{
-											Game.Log(LogLevel.VERBOSE, BlockType.PLAY, "Playable", !Game.Logging ? "" : $"No friendly minions died this game.");
-											return false;
-										}
-										break;
-									}
+									break;
 
 								// implemented in Targeting
+								case PlayReq.REQ_FRIENDLY_MINION_DIED_THIS_GAME:
+								case PlayReq.REQ_FRIENDLY_MINION_OF_RACE_DIED_THIS_TURN:
+								case PlayReq.REQ_FRIENDLY_MINIONS_OF_RACE_DIED_THIS_GAME:
 								case PlayReq.REQ_TARGET_FOR_COMBO:
 								case PlayReq.REQ_FROZEN_TARGET:
 								case PlayReq.REQ_MINION_OR_ENEMY_HERO:
@@ -571,6 +562,7 @@ namespace SabberStoneCore.Model.Entities
 								case PlayReq.REQ_TARGET_WITH_DEATHRATTLE:
 								case PlayReq.REQ_TARGET_WITH_BATTLECRY:
 								case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_DRAGON_IN_HAND:
+								case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_HAS_OVERLOADED_MANA:
 								case PlayReq.REQ_TARGET_IF_AVAILABE_AND_ELEMENTAL_PLAYED_LAST_TURN:
 								case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_MINIMUM_FRIENDLY_MINIONS:
 								case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_MINIMUM_FRIENDLY_SECRETS:
@@ -689,6 +681,9 @@ namespace SabberStoneCore.Model.Entities
 			get => NativeTags.TryGetValue(GameTag.LIFESTEAL, out int value) ? value > 0 : Card.LifeSteal;
 			set => this[GameTag.LIFESTEAL] = value ? 1 : 0;
 		}
+
+		internal static bool RepeatsThisTurn(IPlayable card) =>
+			!(card.Power?.CreatesOwnRepeatCopy ?? false) && (card.IsEcho || card.Card.NonKeywordEcho);
 
 		public bool IsEcho
 		{

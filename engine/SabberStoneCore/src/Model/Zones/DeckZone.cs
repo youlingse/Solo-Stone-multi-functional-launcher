@@ -26,6 +26,8 @@ namespace SabberStoneCore.Model.Zones
 		public const int StartingCards = 30;
 		public const int DeckMaximumCapcity = 99;
 
+        internal readonly List<Auras.Aura> Auras = new List<Auras.Aura>();
+
         public override int FreeSpace => DeckMaximumCapcity - _count;
 
         public override void MoveTo(IPlayable entity, int zonePosition = -1)
@@ -33,6 +35,24 @@ namespace SabberStoneCore.Model.Zones
             // Historical field snapshots retain the old 60-slot backing array.
             if (_entities.Length < DeckMaximumCapcity) Array.Resize(ref _entities, DeckMaximumCapcity);
             base.MoveTo(entity, zonePosition);
+            for (int i = Auras.Count - 1; i >= 0; i--)
+                Auras[i].EntityAdded(entity);
+        }
+
+        public override IPlayable Remove(IPlayable entity)
+        {
+            var removed = base.Remove(entity);
+            for (int i = Auras.Count - 1; i >= 0; i--)
+                Auras[i].EntityRemoved(entity);
+            return removed;
+        }
+
+        public override IPlayable Remove(int index)
+        {
+            var removed = base.Remove(index);
+            for (int i = Auras.Count - 1; i >= 0; i--)
+                Auras[i].EntityRemoved(removed);
+            return removed;
         }
 
         /// <summary>Capacity is checked before allocation; generated deck identities stay hidden.</summary>
@@ -84,6 +104,7 @@ namespace SabberStoneCore.Model.Zones
 		{
             if (entity[GameTag.PREPARED] != 0) ((Playable)entity).ResetCost();
 			base.Add(entity, zonePosition);
+            Actions.TransformRules.Reapply(entity);
             Actions.LifecycleRules.AdmitRecruit(entity);
 
 			entity.Power?.Trigger?.Activate(entity, TriggerActivation.DECK);
@@ -107,11 +128,11 @@ namespace SabberStoneCore.Model.Zones
 			newEntity.Zone = this;
 		}
 
-		public IPlayable TopCard => _entities[_count - 1];
+		public IPlayable TopCard => IsEmpty ? null : _entities[_count - 1];
 
 		public void Fill(IReadOnlyCollection<string> excludeIds = null)
 		{
-			IReadOnlyList<Card> cards = Cards.RandomPool(Game, PoolDestination.Deck).ClassAndNeutral(Controller.HeroClass);
+			IReadOnlyList<Card> cards = Cards.RandomPool(Game, PoolDestination.Deck, null, Controller).ClassAndNeutral(Controller.HeroClass);
 			int cardsToAdd = StartingCards - _count;
 
 			Game.Log(LogLevel.INFO, BlockType.PLAY, "Deck", !Game.Logging ? "" :

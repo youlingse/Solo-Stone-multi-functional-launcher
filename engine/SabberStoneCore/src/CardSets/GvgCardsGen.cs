@@ -12,11 +12,13 @@
 // GNU Affero General Public License for more details.
 #endregion
 using System.Collections.Generic;
+using System.Linq;
 using SabberStoneCore.Actions;
 using SabberStoneCore.Auras;
 using SabberStoneCore.Enchants;
 using SabberStoneCore.Conditions;
 using SabberStoneCore.Enums;
+using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
 using SabberStoneCore.Tasks;
 using SabberStoneCore.Tasks.SimpleTasks;
@@ -90,8 +92,26 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("GVG_035", new CardDef(new Power
 			{
-				PowerTask = new AddCardTo("GVG_035", EntityType.DECK)
-			}));
+				DeathrattleTask = new CustomTask((g, c, s, t, stack) => {
+					if (g.HistoricalCardReplay)
+					{
+						new MoveToDeck(EntityType.SOURCE).Process(g, c, s, t, stack);
+						return;
+					}
+					if (c.BoardZone.IsFull) return;
+					var dormant = (Minion)Entity.FromCard(c, Cards.FromId("GVG_035"));
+					DormantRules.PrepareConditionalEntry(dormant);
+					Generic.SummonEntry(g, dormant, ((Minion)s).LastBoardPosition, s);
+				})
+			}) {
+				Configure = card => {
+					card.ConsumesHistory = true;
+					card.Dormant = new DormantDefinition(new SelfCondition(source =>
+						source.Game.HistoryFacts.Query.Deaths().Where(f => f.Sequence > DormantRules.SleepCheckpoint(source)
+							&& f.ControllerId == source.Controller.Id && f.DefinitionKnown && f.Definition.ReadDefinition().IsRace(Race.BEAST))
+							.Take(2).Count() == 2));
+				}
+			});
 
 			// ----------------------------------------- MINION - DRUID
 			// [GVG_080] Druid of the Fang - COST:5 [ATK:4/HP:4]
@@ -123,9 +143,12 @@ namespace SabberStoneCore.CardSets
 			cards.Add("GVG_031", new CardDef(new Dictionary<PlayReq, int>() {{PlayReq.REQ_TARGET_TO_PLAY,0},{PlayReq.REQ_MINION_TARGET,0},{PlayReq.REQ_ENEMY_TARGET,0}}, new Power
 			{
 				// http://hearthstone.gamepedia.com/Recycle
-				PowerTask = ComplexTask.Create(
-					new CopyTask(EntityType.TARGET, Zone.DECK, toOpponent: true),
-					new MoveToSetaside(EntityType.TARGET))
+				PowerTask = new CustomTask((game, controller, source, target, stack) =>
+				{
+					if (CoopRules.LockedOnBoard(game, target)) return;
+					new CopyTask(EntityType.TARGET, Zone.DECK, toOpponent: true).Process(game, controller, source, target, stack);
+					new MoveToSetaside(EntityType.TARGET).Process(game, controller, source, target, stack);
+				})
 			}));
 
 			// ------------------------------------------ SPELL - DRUID
@@ -344,9 +367,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("GVG_087", new CardDef(new Power
 			{
-				// TODO [GVG_087] Steamwheedle Sniper && Test: Steamwheedle Sniper_GVG_087
-				//PowerTask = null,
-				//Trigger = null,
+				Aura = new Aura(AuraType.CONTROLLER, new Effect(GameTag.STEADY_SHOT_CAN_TARGET, EffectOperator.SET, 1))
 			}));
 
 			// ----------------------------------------- SPELL - HUNTER
@@ -492,14 +513,14 @@ namespace SabberStoneCore.CardSets
 			{
 				PowerTask = ComplexTask.Create(
 					new ConditionTask(EntityType.SOURCE, SelfCondition.IsControllingRace(Race.MECHANICAL)),
-					new FlagTask(true, ComplexTask.DamageRandomTargets(4, EntityType.ENEMIES, 1)))
+					new FlagTask(true, new EnqueueTask(4, ComplexTask.DamageRandomTargets(1, EntityType.ENEMIES, 1))))
 			}));
 
 			// ------------------------------------------ MINION - MAGE
 			// [GVG_007] Flame Leviathan - COST:7 [ATK:7/HP:7]
 			// - Race: mechanical, Set: gvg, Rarity: legendary
 			// --------------------------------------------------------
-			// Text: <b>Rush</b>. When you draw this, deal 2 damage to all characters except Mechs.
+			// Text: When you draw this, deal 2 damage to all characters.
 			// --------------------------------------------------------
 			// GameTag:
 			// - ELITE = 1
@@ -507,10 +528,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("GVG_007", new CardDef(new Power
 			{
-				TopdeckTask = ComplexTask.Create(
-					new IncludeTask(EntityType.ALL),
-					new FilterStackTask(SelfCondition.IsNotRace(Race.MECHANICAL)),
-					new DamageTask(2, EntityType.STACK))
+				TopdeckTask = new DamageTask(2, EntityType.ALL)
 			}));
 
 			// ------------------------------------------ MINION - MAGE
@@ -693,11 +711,16 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			// Text: Summon three 1/1 Silver Hand Recruits. Equip a 1/4 Weapon.
 			// --------------------------------------------------------
+			var summonRecruits = new SummonTask("CS2_101t", 3, SummonSide.SPELL);
+			var equipLightJustice = new WeaponTask("CS2_091");
 			cards.Add("GVG_061", new CardDef(new Power
 			{
-				PowerTask = ComplexTask.Create(
-					new EnqueueTask(3, new SummonTask("CS2_101t", SummonSide.SPELL)),
-					new WeaponTask("CS2_091"))
+				PowerTask = new CustomTask((game, controller, source, target, stack) =>
+				{
+					summonRecruits.Process(game, controller, source, target, stack);
+					// Equipping is independent of how many Recruits fit on the board.
+					equipLightJustice.Process(game, controller, source, target, stack);
+				})
 			}));
 
 			// --------------------------------------- WEAPON - PALADIN
@@ -1109,7 +1132,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("GVG_024", new CardDef(new Power
 			{
-				Aura = new AdaptiveEffect(GameTag.ATK, EffectOperator.ADD, p => p.Controller.BoardZone.Any(m => m.IsRace(Race.MECHANICAL)) ? 2 : 0)
+				Aura = new AdaptiveEffect(GameTag.ATK, EffectOperator.ADD, p => p.Controller.BoardZone.AnyInteractable(m => m.IsRace(Race.MECHANICAL)) ? 2 : 0)
 			}));
 
 		}
@@ -1210,9 +1233,7 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("GVG_066", new CardDef(new Power
 			{
-				// TODO [GVG_066] Dunemaul Shaman && Test: Dunemaul Shaman_GVG_066
-				//PowerTask = null,
-				//Trigger = null,
+				Trigger = ForgetfulRules.Trigger()
 			}));
 
 			// ----------------------------------------- SPELL - SHAMAN
@@ -1533,16 +1554,16 @@ namespace SabberStoneCore.CardSets
 			// [GVG_056] Iron Juggernaut - COST:6 [ATK:6/HP:5]
 			// - Race: mechanical, Set: gvg, Rarity: legendary
 			// --------------------------------------------------------
-			// Text: <b>Battlecry:</b> Shuffle a Mine into your opponent's deck. When drawn, it explodes for 10 damage.
+			// Text: <b>Battlecry and Deathrattle:</b> Shuffle a Mine into your opponent's deck. When drawn, explode for 10 damage!
 			// --------------------------------------------------------
 			// GameTag:
 			// - ELITE = 1
-			// - BATTLECRY = 1
+			// - BATTLECRY = 1, DEATHRATTLE = 1
 			// --------------------------------------------------------
 			cards.Add("GVG_056", new CardDef(new Power
 			{
-				// TODO Test: Iron Juggernaut_GVG_056
-				PowerTask = new AddCardTo("GVG_056t", EntityType.OP_DECK)
+				PowerTask = new AddCardTo("GVG_056t", EntityType.OP_DECK),
+				DeathrattleTask = new AddCardTo("GVG_056t", EntityType.OP_DECK)
 			}));
 
 			// --------------------------------------- MINION - WARRIOR
@@ -1589,6 +1610,7 @@ namespace SabberStoneCore.CardSets
 						var hit = pool[g.Random.Next(pool.Count)];
 						g.OnRandomHappened(true);
 						Generic.DamageCharFunc.Invoke(spell, hit, 1, true);
+						// untouchable-ok: Damage resolution must observe every pending death.
 						if (g.Player1.BoardZone.Any(m => m.ToBeDestroyed || m.Health <= 0) || g.Player2.BoardZone.Any(m => m.ToBeDestroyed || m.Health <= 0)) return;
 					}
 				})
@@ -1607,7 +1629,7 @@ namespace SabberStoneCore.CardSets
 			cards.Add("GVG_052", new CardDef(new Dictionary<PlayReq, int>() {{PlayReq.REQ_TARGET_TO_PLAY,0},{PlayReq.REQ_MINION_TARGET,0}}, new Power
 			{
 				PowerTask = new DestroyTask(EntityType.TARGET),
-				Aura = new AdaptiveCostEffect(p => p.Controller.BoardZone.Any(m => m.Damage > 0) ? 4 : 0)
+				Aura = new AdaptiveCostEffect(p => p.Controller.BoardZone.AnyInteractable(m => m.Damage > 0) ? 4 : 0)
 			}));
 
 			// --------------------------------------- WEAPON - WARRIOR
@@ -1671,21 +1693,20 @@ namespace SabberStoneCore.CardSets
 			// [GVG_056t] Burrowing Mine (*) - COST:6
 			// - Set: gvg,
 			// --------------------------------------------------------
-			// Text: [x]You take 10 damage.
-			//       Draw a card. This
-			//       explodes when drawn.
+			// Text: <b>Casts When Drawn</b>
+			//       You take 10 damage.
 			// --------------------------------------------------------
 			// GameTag:
 			// - ImmuneToSpellpower = 1
 			// - TOPDECK = 1
+			// - CASTSWHENDRAWN = 1
 			// --------------------------------------------------------
 			cards.Add("GVG_056t", new CardDef(new Power
 			{
-				PowerTask = ComplexTask.Create(
-					new DamageTask(10, EntityType.HERO),
-					new DrawTask()),
+				PowerTask = new DamageTask(10, EntityType.HERO),
 				TopdeckTask = ComplexTask.Create(
-					new DamageTask(10, EntityType.HERO),
+					new IncludeTask(EntityType.SOURCE),
+					new PlayTask(PlayType.SPELL),
 					new DrawTask())
 			}));
 
@@ -1722,7 +1743,7 @@ namespace SabberStoneCore.CardSets
 			cards.Add("GVG_013", new CardDef(new Power
 			{
 				Aura = new AdaptiveEffect(GameTag.ATK, EffectOperator.ADD,
-					p => p.Controller.BoardZone.Any(m => m.IsRace(Race.MECHANICAL)) ? 2 : 0)
+					p => p.Controller.BoardZone.AnyInteractable(m => m.IsRace(Race.MECHANICAL)) ? 2 : 0)
 			}));
 
 			// --------------------------------------- MINION - NEUTRAL
@@ -2169,6 +2190,7 @@ namespace SabberStoneCore.CardSets
 			{
 				Trigger = new Trigger(TriggerType.TURN_START)
 				{
+					EitherTurn = true,
 					SingleTask = new AddEnchantmentTask("GVG_076a", EntityType.SOURCE)
 				}
 			}));
@@ -2721,7 +2743,7 @@ namespace SabberStoneCore.CardSets
 			cards.Add("GVG_110t", new CardDef(new Power
 			{
 				DeathrattleTask = ComplexTask.Create(
-					new RandomTask(1, EntityType.ENEMIES),
+					RandomTask.Harmful(1, EntityType.ENEMIES),
 					new MathRandTask(1, 4),
 					new DamageNumberTask(EntityType.STACK))
 			}));

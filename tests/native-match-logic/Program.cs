@@ -37,12 +37,16 @@ internal static partial class Program
             ["--npc-pets-only"] = () => { NpcPetSeatTests(); Console.WriteLine("PASS npc pet seats: resolution, forms, world seats"); },
             ["--coin-flip-only"] = () => { CoinFlipControl(); Console.WriteLine("PASS coin flip: launch-bound control"); },
             ["--debug-scenario-only"] = DebugScenarioChecks,
+            ["--sandbox-stage-only"] = SandboxStageTests.Run,
             ["--fair-view-only"] = FairViewChecks,
             ["--match-event-log-only"] = MatchEventLogChecks,
             ["--controller-admission-only"] = ControllerAdmissionControls,
+            ["--uldum-fx"] = UldumFxHistoryProof.Run,
             ["--hero-replacement-only"] = HeroReplaceHistoryProof.Run,
             ["--wild-fx-history-only"] = WildFxHistoryProof.Run,
+            ["--dragons-fx-history-only"] = DragonsFxHistoryProof.Run,
             ["--weapon-equip-history-only"] = WeaponEquipHistoryProof.Run,
+            ["--dungeon-run-presentation-only"] = DungeonRunPresentationProof.Run,
         };
         var unknown = args.Where(arg => !slices.ContainsKey(arg)).ToArray();
         if (unknown.Length != 0) throw new ArgumentException("Unknown argument: " + string.Join(" ", unknown));
@@ -70,6 +74,7 @@ internal static partial class Program
         FairViewHiddenOfferProof.CanonicalPrivacyAssertions();
         B16RetainedMapPrivacy();
         Unpinned_FairIllusionDamage();
+        TombsMirageFairView();
         EvTimeFairTimelines();
     }
 

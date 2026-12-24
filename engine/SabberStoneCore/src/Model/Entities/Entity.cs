@@ -268,18 +268,24 @@ namespace SabberStoneCore.Model.Entities
                 int previousMinionLimit = megaMinion == null ? 1 : Actions.CombatRules.AttackLimit(megaMinion);
                 int previousAttackLimit = windfuryHero?.AttackLimit ?? 1;
                 // Freeze identity before any hidden-to-public ZONE tag, including direct zone edits.
-                if (_history && t == GameTag.ZONE && this is IPlayable playable
+                bool recordHistory = _history && Game.PowerHistory != null && Game.PowerHistory.Enabled;
+                // Packet-free forks still track public hand observations (PowerHistory.Add does it for recorded ones).
+                bool observeOnly = _history && Game.PowerHistory != null && !Game.PowerHistory.Enabled;
+                if (observeOnly && t == GameTag.ZONE) Game.PowerHistory.ObserveZoneChange(Id, value);
+                if (recordHistory && t == GameTag.ZONE && this is IPlayable playable
                     && (this[t] == (int)Enums.Zone.DECK || this[t] == (int)Enums.Zone.HAND)
                     && (value == (int)Enums.Zone.PLAY || value == (int)Enums.Zone.GRAVEYARD || value == (int)Enums.Zone.REMOVEDFROMGAME)
                     && !(value == (int)Enums.Zone.PLAY && Card.IsSecret && this[GameTag.QUEST] != 1))
                     Game.PowerHistory.Add(PowerHistoryBuilder.ShowEntity(playable));
 				if (_logging)
 					Game.Log(LogLevel.DEBUG, BlockType.TRIGGER, "Entity", !Game.Logging? "":$"{this} set data {t} to {value}");
-				if (_history && ((int)t < 1000 || t == GameTag.TAG_SCRIPT_DATA_NUM_6 || t == Actions.TemporaryRules.Temporary || t == GameTag.DORMANT || t == GameTag.DORMANT_VISUAL || t == GameTag.DORMANT_AWAKENED_THIS_TURN || t == GameTag.REBORN || t == GameTag.HAS_BEEN_REBORN
+				if (recordHistory && ((int)t < 1000 || t == GameTag.TAG_SCRIPT_DATA_NUM_3 || t == GameTag.TAG_SCRIPT_DATA_NUM_4
+                    || t == GameTag.TAG_SCRIPT_DATA_NUM_6 || t == Actions.TemporaryRules.Temporary || t == GameTag.DORMANT || t == GameTag.DORMANT_VISUAL || t == GameTag.DORMANT_AWAKENED_THIS_TURN || t == GameTag.REBORN || t == GameTag.HAS_BEEN_REBORN || t == GameTag.SPELLBURST
                     || t == GameTag.REWIND || t == GameTag.USED_REWIND || t == Actions.CombatRules.Tag4128
                     || t == Actions.BonusEffects.Keyword1 || t == Actions.BonusEffects.Keyword2
                     || t == GameTag.PREPARE || t == GameTag.DECK_ACTION_COST || t == GameTag.PREPARING
                     || t == GameTag.LOCATION_ACTION_COST || t == GameTag.LOCATION_ACTION_COOLDOWN
+                    || t == GameTag.ALTERNATE_MOUSE_OVER_CARD || t == GameTag.ENCHANTMENT_BANNER_TEXT
                     || (int)t == 4239 || (int)t == 4240
                     || t == GameTag.PREPARED || t == GameTag.IS_USING_PREPARE_OPTION || t == GameTag.PREPARE_REVEALED
                     || ((t == GameTag.QUEST_REWARD_DATABASE_ID || t == GameTag.REPEATABLE)
@@ -290,7 +296,7 @@ namespace SabberStoneCore.Model.Entities
                             this is Weapon && t == GameTag.ATK ? value + (AuraEffects?.ATK ?? 0) : value));
 
 				_data[t] = value;
-                if (_history && t == GameTag.REVEALED && value != 0 && this is IPlayable revealedHand)
+                if ((recordHistory || observeOnly) && t == GameTag.REVEALED && value != 0 && this is IPlayable revealedHand)
                     Game.PowerHistory.RememberRevealedHand(revealedHand);
                 windfuryHero?.UpdateAttackReadinessAfterAttackLimitChange(previousAttackLimit);
                 if (megaMinion != null && megaMinion.NumAttacksThisTurn > 0 && previousMinionLimit != Actions.CombatRules.AttackLimit(megaMinion))
@@ -328,20 +334,28 @@ namespace SabberStoneCore.Model.Entities
 
 		/// <summary>Builds a new subclass of entity that can be added to a SabberStone game instance.</summary>
 		/// <param name="controller">The controller of the entity.</param>
-		/// <param name="card">The card from which the entity must be derived.</param>
+		/// <param name="definition">The card from which the entity must be derived.</param>
 		/// <param name="tags">The tags preset for the entity.</param>
 		/// <param name="zone">The zone in which the entity must spawn.</param>
 		/// <param name="id">The EntityID to assign to the newly created entity.</param>
 		/// <param name="zonePos">The position to be placed when the entity is summoned to Board.</param>
 		/// <param name="creator">The creator entity of the new entity.</param>
+		/// <param name="rebornFrom">The original entity ID for a Reborn creation.</param>
 		/// <returns></returns>
 		/// <exception cref="EntityException"></exception>
 		public static IPlayable FromCard(in Controller controller, in Card card,
 			IDictionary<GameTag, int> tags = null,
 			in IZone zone = null, in int id = -1, in int zonePos = -1,
-			in IEntity creator = null)
-		{
-			Game game = controller.Game;
+			in IEntity creator = null, int rebornFrom = 0)
+		    => Create(controller, controller.Game.MatchCard(card), tags, zone, id, zonePos, creator, rebornFrom);
+
+        private static IPlayable Create(in Controller controller, Card card, IDictionary<GameTag, int> tags,
+            in IZone zone, in int id, in int zonePos, in IEntity creator, int rebornFrom)
+        {
+            Game game = controller.Game;
+            card = game.CardForHistoricalReplay(card);
+            var currentOptions = id >= 0 && game.IdEntityDic.TryGetValue(id, out var previous)
+                ? previous.ChooseOnePlayables : null;
 
 			tags = tags ?? new EntityData();
 			//tags[GameTag.CARD_ID] = card.AssetId;
@@ -434,7 +448,11 @@ namespace SabberStoneCore.Model.Entities
 					});
 				}
 				else
-					controller.Game.PowerHistory.Add(PowerHistoryBuilder.FullEntity(result));
+				{
+					var full = PowerHistoryBuilder.FullEntity(result);
+					full.RebornFrom = rebornFrom;
+					controller.Game.PowerHistory.Add(full);
+				}
 			}
 
 			if (zone != null) // add entity to the appropriate zone if it was given
@@ -455,42 +473,13 @@ namespace SabberStoneCore.Model.Entities
 
 			if (result.ChooseOne || EitherSideRules.Supports(result.Card))
 			{
-				if (result.Card.Id == "TRL_343")
-				{ // Wardruid Loti
-					var data = new EntityData
-					{
-						[GameTag.CREATOR] = result.Id,
-						[GameTag.PARENT_CARD] = result.Id
-					};
-					IPlayable[] playables = new[]
-					{
-						FromCard(in controller, Cards.FromId("TRL_343at1"), data, controller.SetasideZone),
-						FromCard(in controller, Cards.FromId("TRL_343ct1"), data, controller.SetasideZone),
-						FromCard(in controller, Cards.FromId("TRL_343dt1"), data, controller.SetasideZone),
-						FromCard(in controller, Cards.FromId("TRL_343bt1"), data, controller.SetasideZone)
-					};
-
-					result.ChooseOnePlayables = playables;
-				}
-				else
-				{
-
-					Card[] options = ChooseOneOptions.Resolve(result.Card);
-					result.ChooseOnePlayables = new IPlayable[2];
-					result.ChooseOnePlayables[0] =
-						id < 0 ? FromCard(controller,
-								options[0],
-								ChooseOneOptions.OptionData(controller, result.Id, result.Card),
-								controller.SetasideZone) :
-							controller.SetasideZone.ToList().Find(p => p[GameTag.CREATOR] == result.Id && p.Card.Id == options[0].Id);
-
-					result.ChooseOnePlayables[1] =
-						id < 0 ? FromCard(controller,
-								options[1],
-								ChooseOneOptions.OptionData(controller, result.Id, result.Card),
-								controller.SetasideZone) :
-							controller.SetasideZone.ToList().Find(p => p[GameTag.CREATOR] == result.Id && p.Card.Id == options[1].Id);
-				}
+                var setaside = controller.SetasideZone;
+                bool legacyLoti = game.LegacyTwoBranchReplay && card.Id == "TRL_343";
+                result.ChooseOnePlayables = id < 0 || legacyLoti
+                    ? ChooseOneOptions.Create(controller, result, true, legacyLoti) :
+                    ChooseOneOptions.Resolve(result.Card).Select(option =>
+                        currentOptions?.FirstOrDefault(p => p?.Card.Id == option.Id) ?? setaside
+                            .LastOrDefault(p => p[GameTag.PARENT_CARD] == result.Id && p.Card.Id == option.Id)).ToArray();
 			}
 
 			Actions.RunProgressRules.OnCreated(controller, result);
@@ -556,6 +545,9 @@ namespace SabberStoneCore.Model.Entities
 		}
 
 		private bool _toBeDestroyed;
+
+		// Record a completed destruction without scheduling removal or publishing a pending tag.
+		internal void MarkDestroyed() => _toBeDestroyed = true;
 
 		//public int NumTurnsInPlay
 		//{

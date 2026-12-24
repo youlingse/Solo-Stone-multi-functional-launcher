@@ -79,16 +79,7 @@ internal static class NativeHomeUI
     // Native Journal labels read "Journal"/"Quest Log"; the slot opens Feats, so it says so.
     private static void LabelFeats(Box box, Action<string> report)
     {
-        // Offline the retail drawer logic hides the Journal widget (no journal data); show it whenever the drawer is up.
-        var widget = box.m_journalButtonWidget;
-        var template = (widget as WidgetInstance)?.Widget as WidgetTemplate;
-        if (widget != null && template != null && template.IsDesiredHidden && box.m_StoreButton != null
-            && box.m_StoreButton.gameObject.activeInHierarchy)
-        {
-            widget.Show();
-            widget.TriggerEvent("ENABLE_INTERACTION");
-            report?.Invoke("NATIVE_MENU journal widget shown as Feats");
-        }
+        ShowJournalWidget(box, report);
         var journalValues = JournalValues();
         foreach (Component label in DrawerText(box))
         {
@@ -381,7 +372,7 @@ internal static class NativeHomeUI
         if (journal != null) { MoveX(journal, packs.position.x - step); MoveX(store, packs.position.x - 2 * step); }
         else MoveX(store, packs.position.x - step);
         var mesh = box.m_Drawer?.GetDrawerMesh();
-        if (mesh == null || mesh.bounds.size.x <= 0) { PlaceJournalWidget(box, journal, store); return; }
+        if (mesh == null || mesh.bounds.size.x <= 0) { PlaceJournalWidget(box, journal); return; }
         float middle = journal != null ? packs.position.x - step / 2 : packs.position.x;
         float centre = mesh.bounds.center.x, shift = centre - middle;
         if (Math.Abs(shift) > Math.Abs(step) * 0.001f)
@@ -390,27 +381,73 @@ internal static class NativeHomeUI
                 if (slot != null) MoveX(slot, slot.position.x + shift);
             report?.Invoke("NATIVE_MENU drawer centred x=" + centre + " shift=" + shift + " spacing=" + step + " feats=" + (journal != null));
         }
-        PlaceJournalWidget(box, journal, store);
+        PlaceJournalWidget(box, journal);
     }
 
     internal const string JournalSlotName = "Box_Button_Journal";
-    // Live lane 2 at unit scale the quill read smaller than its Store/Packs/Collection neighbours.
-    internal const float FeatsIconScale = 1.25f;
+    // The Phone prefab draws the quill larger relative to its neighbouring drawer icons.
+    private const float FeatsIconScale = 1.25f, PhoneFeatsIconScale = 0.7f;
+    internal static float FeatsScaleFor(bool phoneUi) => phoneUi ? PhoneFeatsIconScale : FeatsIconScale;
 
-    // Put the Journal widget in its drawer slot at the Store icon's offset within its own slot, at unit scale.
-    private static void PlaceJournalWidget(Box box, Transform journal, Transform store)
+    internal static bool DrawerFeatsPresent(Box box) =>
+        box != null && box.m_StoreButton != null && box.m_StoreButton.gameObject.activeInHierarchy;
+
+    internal static bool DrawerFeatsVisible(Box box) =>
+        DrawerFeatsPresent(box) && SceneMgr.Get()?.GetMode() == SceneMgr.Mode.HUB && box.GetState() == Box.State.HUB_WITH_DRAWER;
+
+    // True while the drawer's button hierarchy is up: the settled HUB_WITH_DRAWER state and the opening/closing
+    // transitions around it, including the drawer sliding away after a mode click, when the scene mode has already
+    // left the HUB. The Feats icon follows the drawer through those transitions (#489); being parented to its
+    // slot, it cannot float over other screens once the drawer hierarchy goes down (#425).
+    internal static bool DrawerOnHub(Box box) => DrawerFeatsPresent(box);
+
+    // Offline the retail drawer logic keeps hiding the Journal widget (no journal data). Counter it whenever the
+    // drawer is on the HUB — also mid-transition, or a mode click hides the icon instantly while the drawer is
+    // still on screen — and re-place it at its slot, so it never reappears at the parked transform. Input is
+    // re-enabled only on the settled drawer state.
+    internal static void ShowJournalWidget(Box box, Action<string> report)
+    {
+        var widget = box?.m_journalButtonWidget;
+        var template = (widget as WidgetInstance)?.Widget as WidgetTemplate;
+        if (widget == null || template == null || !template.IsDesiredHidden || !DrawerOnHub(box)) return;
+        widget.Show();
+        SyncJournalPosition(box);
+        if (DrawerFeatsVisible(box)) widget.TriggerEvent("ENABLE_INTERACTION");
+        report?.Invoke("NATIVE_MENU journal widget shown as Feats");
+    }
+
+    internal static void SyncJournalPosition(Box box)
+    {
+        PlaceJournalWidget(box, box.m_StoreButton.transform.parent?.parent?.Find(JournalSlotName));
+    }
+
+    // Make the Journal widget a child of its drawer slot, at the Store icon's offset within its own slot, so it
+    // inherits the drawer animation like the other icons. SetParent(.., false) keeps the local values, so the old
+    // world rotation and parent scale are recorded first and the local values re-derived once.
+    private static void PlaceJournalWidget(Box box, Transform journal)
     {
         var widget = box.m_journalButtonWidget?.transform;
         var storeIcon = box.m_StoreButton?.transform;
         if (journal == null || widget == null || storeIcon == null) return;
-        Vector3 target = journal.position + (storeIcon.position - store.position);
-        Vector3 scale = Vector3.one * FeatsIconScale;
-        bool moved = widget.position != target || widget.localScale != scale;
-        if (widget.position != target) widget.position = target;
-        if (widget.localScale != scale) widget.localScale = scale;
-        // Retail drawer refreshes send DISABLE_INTERACTION while journal data is missing; re-enable after each (re)placement.
-        if (moved) box.m_journalButtonWidget.TriggerEvent("ENABLE_INTERACTION");
+        if (widget.parent != journal)
+        {
+            Vector3 slot = journal.lossyScale;
+            // A zero axis would write Infinity/NaN; retry on a later frame once the slot has a real scale.
+            if (slot.x == 0f || slot.y == 0f || slot.z == 0f) return;
+            Quaternion rotation = widget.rotation;
+            Vector3 size = (widget.parent?.lossyScale ?? Vector3.one) * FeatsScaleFor(UniversalInputManager.UsePhoneUI);
+            widget.SetParent(journal, false);
+            widget.rotation = rotation;
+            widget.localPosition = storeIcon.localPosition;
+            widget.localScale = new Vector3(size.x / slot.x, size.y / slot.y, size.z / slot.z);
+        }
+        // Retail drawer refreshes send DISABLE_INTERACTION while journal data is missing. The widget may have been
+        // placed while the drawer was still opening, so re-enable whenever the settled drawer is synced.
+        if (DrawerFeatsVisible(box)) box.m_journalButtonWidget.TriggerEvent("ENABLE_INTERACTION");
     }
+
+    internal static bool JournalWidgetParented(Box box) =>
+        box?.m_journalButtonWidget?.transform.parent?.name == JournalSlotName;
 
     private static IEnumerable<string> Children(Transform parent)
     {

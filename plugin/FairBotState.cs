@@ -7,12 +7,14 @@ using EngineHero = SabberStoneCore.Model.Entities.Hero;
 using EngineController = SabberStoneCore.Model.Entities.Controller;
 using EngineGame = SabberStoneCore.Model.Game;
 using EngineEntity = SabberStoneCore.Model.Entities.Entity;
+using EngineCard = SabberStoneCore.Model.Card;
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Threading;
 using System.Linq;
 using System.Reflection;
+using SabberStoneCore.Enchants;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -98,6 +100,7 @@ public sealed class FairCard
 #endif
         var minion = card as EngineMinion;
         if (minion != null && card.Zone?.Type == EngineZone.PLAY) {
+            PassiveCantAttack = IsPassiveNonAttacker(minion);
             Doomed = DoomedMinions.Of(minion);
             if (!minion.IsSilenced) Triggers = TriggerMeasures.For(card.Card.Id);
             if (minion.HasDeathrattle && !minion.IsSilenced && card.Power?.DeathrattleTask != null) {
@@ -138,7 +141,15 @@ public sealed class FairCard
     public readonly FairTriggerMeasure[] Triggers;
     public readonly IReadOnlyList<string> Held;
     public readonly bool CantAttack, CantAttackHeroes, Stealth, Immune, Untouchable, RushOnly;
+    internal readonly bool PassiveCantAttack;
     public readonly int AttacksThisTurn, AttackLimit;
+
+    internal static bool IsPassiveNonAttacker(EngineMinion minion) =>
+        minion.CantAttack && (minion.Card.CantAttack || minion[GameTag.CANT_ATTACK] != 0) && !minion.HasTaunt
+        && (minion.IsSilenced || !ActiveText(minion.Power)) && !minion.HasDeathrattle
+        && minion.AppliedEnchantments?.Any(effect => ActiveText(effect.Power)) != true;
+
+    private static bool ActiveText(Power power) => power?.Trigger != null || power?.Aura != null || power?.DeathrattleTask != null;
 }
 
 // Value-only summaries of public card definitions; never execute tasks or inspect creator/payload identities.
@@ -221,6 +232,10 @@ public sealed class FairPlayer
     public readonly CardClass Class;
     public readonly PlayState PlayState;
     public readonly FairCard Hero, HeroPower, Weapon;
+    internal readonly int ResurrectionHealth;
+    internal readonly int ManaSpent;
+    internal readonly bool ComboActive;
+    internal long EffectiveLife => (long)Hero.Health + Hero.Armor + ResurrectionHealth;
     public readonly IReadOnlyList<FairCard> Board, Hand, Locations, Auras, Quests, QuestEffects;
     // own-deck-value: deck cards this search added or improved. Simulated identities only: a masked real card stays out.
     public readonly IReadOnlyList<FairCard> DeckAdded, DeckUpgraded;
@@ -241,6 +256,8 @@ public sealed class FairPlayer
         OpaqueQuestRewards = opaqueRewards == null || opaqueRewards.Count == 0 ? NoRewards : new ReadOnlyDictionary<int, string>(player.HandZone
             .Where(c => opaqueRewards.ContainsKey(c.Id)).ToDictionary(c => c.Id, c => opaqueRewards[c.Id]));
         PlayerId = player.PlayerId; Mana = player.RemainingMana; BaseMana = player.BaseMana;
+        ComboActive = player.IsComboActive;
+        ManaSpent = player.TotalManaSpentThisGame;
         Class = player.BaseClass;
         OverloadOwed = player.OverloadOwed; OverloadLocked = player.OverloadLocked;
         // One pass over the secret zone, lists only on a hit: most players hold neither secrets nor quests.
@@ -281,6 +298,7 @@ public sealed class FairPlayer
         Board = Snapshot(player.BoardZone);
         Hand = Snapshot(player.HandZone);
 #if ENGINE_SOURCE
+        ResurrectionHealth = SabberStoneCore.Actions.CorpseRules.HeroResurrectionHealth(player);
         var locations = player.BoardZone.GetLocations();
         Locations = locations.Length == 0 ? NoCards : Array.AsReadOnly(locations.Select(c => new FairCard(c)).ToArray());
         var auras = player.SecretZone.Auras;
@@ -320,10 +338,10 @@ internal sealed class FairTags : IReadOnlyDictionary<GameTag, int>
             k[n] = (int)pair.Key; v[n++] = pair.Value;
         }
         if (quest) {
-            foreach (var pair in new[] { (GameTag.QUEST_PROGRESS, progress), (GameTag.QUEST_PROGRESS_TOTAL, total) }) {
-                int at = Array.IndexOf(k, (int)pair.Item1, 0, n);
-                if (at >= 0) v[at] = pair.Item2; else { k[n] = (int)pair.Item1; v[n++] = pair.Item2; }
-            }
+            int pAt = Array.IndexOf(k, (int)GameTag.QUEST_PROGRESS, 0, n);
+            if (pAt >= 0) v[pAt] = progress; else { k[n] = (int)GameTag.QUEST_PROGRESS; v[n++] = progress; }
+            int tAt = Array.IndexOf(k, (int)GameTag.QUEST_PROGRESS_TOTAL, 0, n);
+            if (tAt >= 0) v[tAt] = total; else { k[n] = (int)GameTag.QUEST_PROGRESS_TOTAL; v[n++] = total; }
         }
         Array.Sort(k, v, 0, n);
         keys = k; values = v; Count = n;
@@ -483,17 +501,20 @@ public sealed class FairBotState
     private static readonly GameTag[] DisplayTags = { GameTag.TAG_SCRIPT_DATA_NUM_1, GameTag.TAG_SCRIPT_DATA_NUM_2, (GameTag)2921 }; // 2921 = TAG_SCRIPT_DATA_NUM_6 (absent from the vendor engine DLL)
     internal void ReportFault(SimulationFailureException error) =>
         FaultReporter?.Invoke("simulation-fault action=" + error.Action + " error=" + error.InnerException);
+    private static readonly IReadOnlyDictionary<int, string> EmptyOpaqueRewards = new Dictionary<int, string>();
     private FairBotState InheritReporter(FairBotState state)
     {
         state.FaultReporter = FaultReporter;
         state.discards = discards;
         state.fallbackEvaluator = fallbackEvaluator;
         state.deckRoots = deckRoots;
-        state.opaqueQuestRewards = opaqueQuestRewards.Where(p => state.game.IdEntityDic.TryGetValue(p.Key, out var card)
-            && card.Zone?.Type == EngineZone.HAND).ToDictionary(p => p.Key, p => p.Value);
+        state.opaqueQuestRewards = opaqueQuestRewards.Count == 0
+            ? EmptyOpaqueRewards
+            : opaqueQuestRewards.Where(p => state.game.IdEntityDic.TryGetValue(p.Key, out var card)
+                && card.Zone?.Type == EngineZone.HAND).ToDictionary(p => p.Key, p => p.Value);
         return state;
     }
-    private IReadOnlyDictionary<int, string> opaqueQuestRewards = new Dictionary<int, string>();
+    private IReadOnlyDictionary<int, string> opaqueQuestRewards = EmptyOpaqueRewards;
     // own-deck-value: each player's deck slots, by PlayerId, when the root view was built. Reply views keep them across the owner flip.
     private Dictionary<int, HashSet<int>> deckRoots;
     private IStateEvaluator fallbackEvaluator;
@@ -789,6 +810,9 @@ public sealed class FairBotState
                         || c[SabberStoneCore.Actions.Generic.PrivateDecisionOfferTag] == player.PlayerId)).ToArray()) Mask(copy, player, card);
 #endif
             }
+#if ENGINE_SOURCE
+            player.PrepareFairDeckView(player.PlayerId == owner);
+#endif
             int count = player.DeckCards.Count;
             player.DeckCards.Clear();
             player.DeckCards.AddRange(Enumerable.Repeat(EngineUnknown.UnknownCard, count));
@@ -967,8 +991,31 @@ public sealed class FairBotState
     // leaving an enchantment whose Target is Unknown: its presence and counters describe a hidden card. Retire every
     // such enchantment the same way Mask retires attachments (structural Unknown, references redacted).
     private static readonly Dictionary<CardClass, string[]> secretPools = new Dictionary<CardClass, string[]>();
-    private static string[] SecretPool(CardClass cardClass)
+    private static bool IsClassicSecret(EngineCard card) => Cards.IsFormatLegal(card, FormatType.FT_CLASSIC);
+
+    // Overlay candidates come only from the public hero and match format, never the boss's live deck.
+    internal static IEnumerable<EngineCard> TrackerSecretPool(SabberStoneCore.Config.GenerationFormat format, CardClass heroClass, string heroId)
     {
+        var classes = heroId == "LOOTA_BOSS_48h"
+            ? new[] { CardClass.HUNTER, CardClass.MAGE, CardClass.PALADIN, CardClass.ROGUE }
+            : new[] { heroClass };
+        var cards = format == SabberStoneCore.Config.GenerationFormat.Wild
+            ? Cards.All.Where(card => classes.Contains(card.Class) && card.IsSecret && Cards.IsFormatLegal(card, FormatType.FT_WILD))
+            : classes.SelectMany(cls => SecretPool(format, cls)).Select(Cards.FromId);
+        // Elder Brandlemar's public Hero Power (Dampen Magic) installs Counterspell despite Shaman having no class Secrets.
+        if (heroId == "LOOTA_BOSS_35h")
+        {
+            var counterspell = Cards.FromId("EX1_287");
+            if (counterspell != null) cards = cards.Concat(new[] { counterspell });
+        }
+        return cards.Where(card => card.Power?.Trigger != null && !card.IsQuest)
+            .OrderBy(card => card.Id, StringComparer.Ordinal).GroupBy(card => card.Name).Select(group => group.First());
+    }
+
+    private static string[] SecretPool(SabberStoneCore.Config.GenerationFormat format, CardClass cardClass)
+    {
+        if (format == SabberStoneCore.Config.GenerationFormat.Classic)
+            return ClassicSecrets.Value.Where(card => card.Class == cardClass).Select(card => card.Id).ToArray();
         lock (secretPools)
         {
             string[] pool;
@@ -996,16 +1043,19 @@ public sealed class FairBotState
         complete = true;
         priorMass = 1;
         if (opponentSecretCount == 0 || Bot.Opponent.SecretZone.Any(c => c.IsSecret)) return Array.Empty<string[]>();
-        var prior = CardFrequencies.ForOrEmpty(Bot.Opponent.BaseClass).Where(f => Cards.FromId(f.CardId).IsSecret)
+        bool classic = game.PoolFormat == SabberStoneCore.Config.GenerationFormat.Classic;
+        bool IsCandidate(EngineCard card) => card != null && card.IsSecret && (classic ? IsClassicSecret(card)
+            : !card.Id.StartsWith("VAN_", StringComparison.Ordinal));
+        var prior = CardFrequencies.ForOrEmpty(Bot.Opponent.BaseClass).Where(f => IsCandidate(Cards.FromId(f.CardId)))
             .ToDictionary(f => f.CardId, f => f.Weight, StringComparer.Ordinal);
-        var pool = new HashSet<string>(SecretPool(Bot.Opponent.BaseClass), StringComparer.Ordinal);
+        var pool = new HashSet<string>(SecretPool(game.PoolFormat, Bot.Opponent.BaseClass), StringComparer.Ordinal);
         pool.UnionWith(prior.Keys);
         bool broad = game.HistoryFacts.RecordCount > RootHistoryLimit;
         if (broad) complete = false; // The work cap must not turn a partial history into a certificate.
         else {
             var history = game.HistoryFacts.Query;
             var publicCards = history.Events<HistoryCardFact>().Where(f => f.DefinitionKnown).ToArray();
-            pool.UnionWith(publicCards.Where(f => f.ControllerId == Bot.Opponent.Id && Cards.FromAssetId(f.DbfId).IsSecret)
+            pool.UnionWith(publicCards.Where(f => f.ControllerId == Bot.Opponent.Id && IsCandidate(Cards.FromAssetId(f.DbfId)))
                 .Select(f => Cards.FromAssetId(f.DbfId).Id));
             var knownNonSecrets = new HashSet<int>(publicCards.Where(f => f.EntityId != 0
                 && !Cards.FromAssetId(f.DbfId).IsSecret).Select(f => f.EntityId));
@@ -1022,7 +1072,8 @@ public sealed class FairBotState
                 || history.Events<CardTransferredFact>().Any(f => f.ControllerId == Bot.Opponent.Id)
                 || publicCards.Any(f => Cards.FromAssetId(f.DbfId).Id == "TIME_860");
         }
-        if (broad || pool.Count < opponentSecretCount) pool.UnionWith(AllImplementedSecrets.Value);
+        if (broad || pool.Count < opponentSecretCount)
+            pool.UnionWith(classic ? ClassicSecrets.Value.Select(card => card.Id) : AllImplementedSecrets.Value);
         // Priors order work only: even tiny-prior blockers remain in exhaustive certification.
         var ordered = pool.OrderByDescending(id => prior.TryGetValue(id, out double weight) ? weight : 0)
             .ThenBy(id => id, StringComparer.Ordinal).ToArray();
@@ -1056,8 +1107,11 @@ public sealed class FairBotState
         secretWorldPriorMass = priorMass;
         return secretWorlds = worlds;
     }
+    private static readonly Lazy<EngineCard[]> ClassicSecrets = new Lazy<EngineCard[]>(() => Cards.All
+        .Where(card => card.IsSecret && IsClassicSecret(card)).OrderBy(card => card.Id, StringComparer.Ordinal).ToArray());
     private static readonly Lazy<string[]> AllImplementedSecrets = new Lazy<string[]>(() => Cards.All
-        .Where(c => c.Implemented && c.IsSecret).Select(c => c.Id).Distinct(StringComparer.Ordinal).ToArray());
+        .Where(c => c.Implemented && c.IsSecret && !c.Id.StartsWith("VAN_", StringComparison.Ordinal))
+        .Select(c => c.Id).Distinct(StringComparer.Ordinal).ToArray());
     internal FairBotState WithOpponentSecrets(IReadOnlyList<string> secrets, int sample)
     {
         if (secrets.Count != opponentSecretSlots.Length) throw new ArgumentException("Sample must match the reserved Secret slots.", nameof(secrets));
@@ -1083,7 +1137,7 @@ public sealed class FairBotState
         var bot = game.Player1.PlayerId == botId ? game.Player1 : game.Player2;
         var own = bot.SecretZone.Where(card => card.IsSecret).OrderBy(card => card.Id).ToArray();
         if (own.Length == 0) return;
-        var pool = SecretPool(bot.BaseClass).ToList();
+        var pool = SecretPool(game.PoolFormat, bot.BaseClass).ToList();
         var random = new Random(seed);
         foreach (var old in own)
         {
@@ -1348,7 +1402,8 @@ public sealed class FairBotState
     private static bool HasBoundaryState(IEntity entity) =>
         (entity.AppliedEnchantments?.Count ?? 0) != 0
         // Custom rule state lives in tags; unfamiliar state is never certified quiet.
-        || entity.NativeTags.Any(t => t.Value != 0 && (int)t.Key >= 30000)
+        // Starting deck eligibility is immutable across turn boundaries.
+        || entity.NativeTags.Any(t => t.Value != 0 && (int)t.Key >= 30000 && t.Key != EngineController.SingletonOverride)
         || entity[SabberStoneCore.Actions.TemporaryRules.Temporary] != 0;
 #endif
     internal double EndpointFailureValue(double value, DeckPlanEvaluator evaluator)
@@ -1429,14 +1484,28 @@ public sealed class FairBotState
     private FairBotState WithGame(EngineGame clone)
     {
         if (ownDeckKnowledge.Count == 0) return InheritReporter(new FairBotState(clone, owner, style, null, opponentSecretCount, ownDeckKnowledge, materializeOwnDeckTriggers, opponentSecretSlots));
-        var known = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var pair in ownDeckKnowledge) known.Add(pair.Key, pair.Value);
         var next = clone.Player1.PlayerId == owner ? clone.Player1 : clone.Player2;
-        foreach (var card in Bot.DeckZone.Where(c => !(c is EngineUnknown)))
-            if (known.TryGetValue(card.Card.Id, out int count) && !next.DeckZone.Any(c => c.Id == card.Id))
+        Dictionary<string, int> known = null;
+        foreach (var card in Bot.DeckZone)
+        {
+            if (card is EngineUnknown) continue;
+            if (!ownDeckKnowledge.TryGetValue(card.Card.Id, out int origCount)) continue;
+            bool stillInDeck = false;
+            foreach (var nc in next.DeckZone)
+                if (nc.Id == card.Id) { stillInDeck = true; break; }
+            if (stillInDeck) continue;
+            if (known == null)
+            {
+                known = new Dictionary<string, int>(ownDeckKnowledge.Count, StringComparer.Ordinal);
+                foreach (var pair in ownDeckKnowledge) known.Add(pair.Key, pair.Value);
+            }
+            if (known.TryGetValue(card.Card.Id, out int count))
             { if (count == 1) known.Remove(card.Card.Id); else known[card.Card.Id] = count - 1; }
-        return InheritReporter(new FairBotState(clone, owner, style, null, opponentSecretCount,
-            new ReadOnlyDictionary<string, int>(new SortedDictionary<string, int>(known, StringComparer.Ordinal)), materializeOwnDeckTriggers, opponentSecretSlots));
+        }
+        IReadOnlyDictionary<string, int> nextKnowledge = known == null
+            ? ownDeckKnowledge
+            : new ReadOnlyDictionary<string, int>(new SortedDictionary<string, int>(known, StringComparer.Ordinal));
+        return InheritReporter(new FairBotState(clone, owner, style, null, opponentSecretCount, nextKnowledge, materializeOwnDeckTriggers, opponentSecretSlots));
     }
     private static void Mask(EngineGame game, EngineController player, IPlayable old)
     {
@@ -1542,16 +1611,17 @@ public sealed class FairBotState
     internal bool HasLocationHand => Bot.HandZone.Any(card => card is BoardObject);
     internal bool IsLocation(int id) => game.IdEntityDic.TryGetValue(id, out var entity) && entity is BoardObject;
 #endif
-    public BotAction[] Actions => RewindKeep != null ? new[] { RewindKeep } : CanExpand ? Bot.Options().Select(BotAction.From).ToArray() : new BotAction[0];
-    public BotAction[] OrderedActions => RewindKeep != null ? new[] { RewindKeep } : CanExpand ? Bot.Options().OrderByDescending(LocalBot.Score)
-        .ThenBy(t => BotAction.From(t).ToString(), StringComparer.Ordinal).Select(BotAction.From).ToArray() : new BotAction[0];
+    private BotAction[] cachedActions, cachedOrderedActions;
+    public BotAction[] Actions => cachedActions ?? (cachedActions = RewindKeep != null ? new[] { RewindKeep } : CanExpand ? LocalBot.FilterTargets(Bot.Options()).Select(BotAction.From).ToArray() : Array.Empty<BotAction>());
+    public BotAction[] OrderedActions => cachedOrderedActions ?? (cachedOrderedActions = RewindKeep != null ? new[] { RewindKeep } : CanExpand ? LocalBot.FilterTargets(Bot.Options()).OrderByDescending(LocalBot.Score)
+        .ThenBy(t => BotAction.From(t).ToString(), StringComparer.Ordinal).Select(BotAction.From).ToArray() : Array.Empty<BotAction>());
     public FairBotState Apply(BotAction action)
     {
 #if ENGINE_SOURCE
         // CloneForSimulation already retained the candidate and removed its transaction/offer.
         if (RewindKeep != null && RewindKeep.Equals(action)) return WithGame(game.CloneExact());
-        // Hand-form upgrades patch their current ChangeEntity packet; capture this action's fair packets, not live history.
-        var clone = game.CloneExact(history: true);
+        // Only record PowerHistory on simulation clones when opaque quest rewards need packet tracking.
+        var clone = game.CloneExact(history: opaqueQuestRewards.Count != 0);
 #else
         var clone = game.Clone(logging:false, resetRandomSeed:false, history:false);
 #endif
@@ -1600,8 +1670,9 @@ public sealed class FairBotState
             }
             result.opaqueQuestRewards = result.opaqueQuestRewards.Where(p => !retired.Contains(p.Key)).ToDictionary(p => p.Key, p => p.Value);
         }
-        clone.PowerHistory.Full.Clear();
-        clone.PowerHistory.Last.Clear();
+        // A source game built without history clones without a PowerHistory: nothing to clear.
+        if (clone.PowerHistory != null && clone.PowerHistory.Full.Count != 0) clone.PowerHistory.Full.Clear();
+        if (clone.PowerHistory != null && clone.PowerHistory.Last.Count != 0) clone.PowerHistory.Last.Clear();
 #endif
         return result;
     }
@@ -1615,7 +1686,7 @@ public sealed class FairBotState
         if (bot.PlayState == PlayState.LOST) return -1000000;
         if (bot.PlayState == PlayState.TIED) return -100;
         double hpWeight = style == DeckStyle.Control || style == DeckStyle.Frost ? 1.3 : 1.1;
-        double score = hpWeight * Life(bot.Hero) - Life(enemy.Hero)
+        double score = hpWeight * Life(Facts.Own.EffectiveLife) - Life(Facts.Opponent.EffectiveLife)
             + bot.BoardZone.Sum(m => zeroDoomed && DoomedMinions.Of(m) ? 0 : BoardValue(m)) - enemy.BoardZone.Sum(m => BoardValue(m))
             + bot.HandZone.Sum(c => c is EngineUnknown ? 5.5 : 2 + c.Cost * 1.8)
             + WeaponValue(bot.Hero.Weapon) - WeaponValue(enemy.Hero.Weapon);
@@ -1623,15 +1694,16 @@ public sealed class FairBotState
         score += bot.BoardZone.GetLocations().Sum(location => location.Durability * 3.0)
             - enemy.BoardZone.GetLocations().Sum(location => location.Durability * 3.0);
 #endif
-        long incoming = enemy.BoardZone.Where(m => !m.IsFrozen).Sum(m => (long)m.AttackDamage);
+        long incoming = enemy.BoardZone.Where(m => !m.IsFrozen && !m.CantAttack).Sum(m => (long)m.AttackDamage);
         if (incoming >= (long)bot.Hero.Health + bot.Hero.Armor && !bot.BoardZone.Any(m => m.HasTaunt)) score -= 200;
         return score;
     }
-    private static double Life(EngineHero hero) => (long)hero.Health + hero.Armor - Math.Max(0, 12L - hero.Health - hero.Armor) * 2;
+    private static double Life(long life) => life - Math.Max(0, 12 - life) * 2;
     private static double WeaponValue(EngineWeapon weapon) => weapon == null ? 0 : (long)weapon.AttackDamage * weapon.Durability * 1.8;
-    private static double BoardValue(EngineMinion minion) => 2 + minion.AttackDamage * 2.2 + minion.Health * 1.2
+    private static double BoardValue(EngineMinion minion) => (FairCard.IsPassiveNonAttacker(minion) ? .1 : 1)
+        * (2 + minion.AttackDamage * 2.2 + minion.Health * 1.2
         + minion.Cost * .6 + (minion.HasTaunt ? 2 : 0) + (minion.HasDivineShield ? 4 : 0)
-        - (minion.IsFrozen ? Math.Min(6, minion.AttackDamage) : 0);
+        - (minion.IsFrozen ? Math.Min(6, minion.AttackDamage) : 0));
     public string Describe() => string.Join("|", new[] { game.Player1, game.Player2 }.Select(p =>
         $"{p.PlayerId}:{p.Hero.Health}:{p.Hero.Armor}:{p.RemainingMana}:" +
 #if ENGINE_SOURCE

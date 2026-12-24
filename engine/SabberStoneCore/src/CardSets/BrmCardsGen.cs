@@ -319,7 +319,7 @@ namespace SabberStoneCore.CardSets
 			cards.Add("BRM_017", new CardDef(new Dictionary<PlayReq, int>() {{PlayReq.REQ_NUM_MINION_SLOTS,1},{PlayReq.REQ_FRIENDLY_MINION_DIED_THIS_GAME,0}}, new Power
 			{
 				PowerTask = ComplexTask.SummonRandomMinionThatDied()
-			}));
+			}) { Configure = card => card.ConsumesHistory = true });
 
 		}
 
@@ -533,7 +533,7 @@ namespace SabberStoneCore.CardSets
 				Trigger = new Trigger(TriggerType.TAKE_DAMAGE)
 				{
 					TriggerSource = TriggerSource.SELF,
-					SingleTask = new SummonTask("BRM_004t", SummonSide.RIGHT)
+					SingleTask = new SummonTask("BRM_022t", SummonSide.RIGHT)
 				}
 			}));
 
@@ -645,7 +645,7 @@ namespace SabberStoneCore.CardSets
 			cards.Add("BRM_030", new CardDef(new Power
 			{
 				PowerTask = new EnqueueTask(2, ComplexTask.Create(
-					new RandomCardTask(EntityType.OP_HERO),
+					new RandomCardTask(EntityType.OP_HERO, CardType.SPELL),
 					new AddStackTo(EntityType.HAND))),
 			}));
 
@@ -699,7 +699,7 @@ namespace SabberStoneCore.CardSets
 			{
 				PowerTask = ComplexTask.Create(
 					new ConditionTask(EntityType.SOURCE, SelfCondition.IsDragonInHand),
-					new FlagTask(true, new DamageTask(3, EntityType.TARGET)))
+					new FlagTask(true, new DamageTask(5, EntityType.TARGET)))
 			}));
 
 		}

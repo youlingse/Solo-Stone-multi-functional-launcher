@@ -31,6 +31,9 @@ namespace SabberStoneCore.Model
 		/// Object holding the information of all known cards.
 		/// </summary>
 		private static readonly CardContainer Data;
+		private static readonly object _assetIndexLock = new object();
+		private static volatile Dictionary<int, Card> _assetIndex;
+		private static volatile int _assetIndexCount;
 
 		/// <summary>
 		/// Specifies which card sets combine into the STANDARD set.
@@ -137,9 +140,8 @@ namespace SabberStoneCore.Model
             WildCostMinionCards = LegacyGenerationV1.Names.Where(n => n.StartsWith("Wild/Cost/", StringComparison.Ordinal))
                 .ToDictionary(n => int.Parse(n.Substring("Wild/Cost/".Length), System.Globalization.CultureInfo.InvariantCulture), n => LegacyGenerationV1.Get(n).ToList());
 
-			// DH has no V1 frozen entry; its live pools must not expand any legacy nine-class input.
 			var demonHunterCards = All.Where(c => c.Collectible && c.Implemented && c.Type != CardType.HERO &&
-				(c.Class == CardClass.DEMONHUNTER ||
+				(c.Class == CardClass.DEMONHUNTER && CardSets.Client.WildModules.IsLegacyDemonHunter(c.Id) ||
 				 !c.ExcludeFromLegacyRandomPools && c.Class == CardClass.NEUTRAL && c.MultiClassGroup == 0)).ToArray();
 			Standard[CardClass.DEMONHUNTER] = demonHunterCards.Where(c => StandardSets.Contains(c.Set)).ToList().AsReadOnly();
 			Wild[CardClass.DEMONHUNTER] = demonHunterCards.ToList().AsReadOnly();
@@ -167,6 +169,20 @@ namespace SabberStoneCore.Model
 
 			// filtered out cards ... cosmetic purpose
 			Data.Cards.Remove("HERO_01c"); // HERO Deathwing
+
+			// Keep the first definition for each asset ID, as the original linear lookup did.
+			RebuildAssetIndexLocked();
+		}
+
+		private static Dictionary<int, Card> RebuildAssetIndexLocked()
+		{
+			var index = new Dictionary<int, Card>();
+			foreach (var card in Data.Cards.Values)
+				if (!index.ContainsKey(card.AssetId))
+					index.Add(card.AssetId, card);
+			_assetIndex = index;
+			_assetIndexCount = Data.Cards.Count;
+			return index;
 		}
 
 		#endregion
@@ -226,8 +242,9 @@ namespace SabberStoneCore.Model
 		/// <returns></returns>
 		public static IEnumerable<Card> FormatTypeCards(FormatType formatType) => formatType == FormatType.FT_STANDARD ? AllStandard : AllWild;
 
-		/// <summary>The match's random-effect pool (policy: GameConfig.PoolFormat). See RandomPools.MatchRandomPool.</summary>
-		public static RandomPools.MatchRandomPool RandomPool(Game game, PoolDestination destination = PoolDestination.Other, Model.Entities.IEntity source = null) => RandomPools.MatchRandomPool.For(game, destination, source);
+		/// <summary>The match's random-effect pool (policy: GameConfig.PoolFormat). See RandomPools.MatchRandomPool.
+		/// The acting controller unlocks their starting deck's conditional ban groups (#481); omitted means none.</summary>
+		public static RandomPools.MatchRandomPool RandomPool(Game game, PoolDestination destination = PoolDestination.Other, Model.Entities.IEntity source = null, Model.Entities.Controller controller = null) => RandomPools.MatchRandomPool.For(game, destination, source, controller);
 
 		/// <summary>
 		/// Checks implemented deck-card legality against the configured format sets, independently of random-generation pools.
@@ -235,7 +252,9 @@ namespace SabberStoneCore.Model
 		/// </summary>
 		public static bool IsFormatLegal(Card card, FormatType formatType) =>
 			card != null && card.Collectible && card.Implemented && !card.Id.StartsWith("HERO", StringComparison.Ordinal) &&
-			(formatType == FormatType.FT_WILD || formatType == FormatType.FT_STANDARD && StandardSets.Contains(card.Set));
+			(ClassicMatchCatalog.Contains(card.Id)
+				? formatType == FormatType.FT_CLASSIC && card.Set == CardSet.VANILLA
+				: formatType == FormatType.FT_WILD || formatType == FormatType.FT_STANDARD && StandardSets.Contains(card.Set));
 
 		/// <summary>
 		/// Returns the default hero class card.
@@ -343,6 +362,15 @@ namespace SabberStoneCore.Model
 		}
 
 		/// <summary>
+		/// Returns the card with the given ID, or null when no such card is loaded. A plain dictionary lookup,
+		/// so it stays correct under parallel first use (no lazily built index).
+		/// </summary>
+		public static bool TryFromId(string cardId, out Card card)
+		{
+			return Data.Cards.TryGetValue(cardId, out card);
+		}
+
+		/// <summary>
 		/// Returns the first collectible card that matches the provided name.
 		/// 
 		/// This string MUST be localized into the loaded language!
@@ -368,15 +396,15 @@ namespace SabberStoneCore.Model
 			var index = _assetIndex;
 			if (index == null || _assetIndexCount != Data.Cards.Count)
 			{
-				// First card per asset id, as the linear scan this replaces returned.
-				index = new Dictionary<int, Card>();
-				foreach (var card in Data.Cards.Values) if (!index.ContainsKey(card.AssetId)) index.Add(card.AssetId, card);
-				_assetIndexCount = Data.Cards.Count; _assetIndex = index;
+				lock (_assetIndexLock)
+				{
+					index = _assetIndex;
+					if (index == null || _assetIndexCount != Data.Cards.Count)
+						index = RebuildAssetIndexLocked();
+				}
 			}
 			return index.TryGetValue(assetId, out var found) ? found : null;
 		}
-		private static volatile Dictionary<int, Card> _assetIndex;
-		private static int _assetIndexCount;
 
 		#endregion
 

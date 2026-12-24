@@ -25,6 +25,10 @@ namespace SabberStoneCore.Model
             if(fact is HeroHealthChangedFact h)
                 return Entity(h.HeroId) && h.OldHealth!=h.NewHealth && Enum.IsDefined(typeof(HistoryHealthChangeReason),h.Reason);
             if(fact is ArmorGainedFact armor) return Entity(armor.EntityId) && armor.Amount>0;
+            if (fact is HeistProgressFact heist)
+                return game.IsHeistEncounter && heist.ControllerId == game.Player1.Id
+                    && Enum.IsDefined(typeof(HeistProgressKind), heist.Kind) && heist.Amount > 0
+                    && (heist.Kind is HeistProgressKind.HeroAttack or HeistProgressKind.HealthRestored || heist.Amount == 1);
             if(fact is AttackHistoryFact attack)
                 return attack.AttackId>0 && attack.AttackId<=attack.Sequence && Entity(attack.AttackerId) && Character(attack.AttackerType)
                     && Entity(attack.TargetId) && Owner(attack.TargetControllerId) && Character(attack.TargetType)
@@ -281,7 +285,7 @@ namespace SabberStoneCore.Model
                 s.AttackDamage,s.AttackerIncarnation,s.AttackerDefinition,s.TargetPreHitHealth,s.TargetPreHitArmor,s.ResolutionId);
             if(f is AttackFinishedFact e) return new AttackFinishedFact(f.Sequence,f.Turn,f.ControllerId,f.ActiveControllerId,e.AttackId,Visible(e.AttackerId),e.AttackerType,Visible(e.TargetId),e.TargetControllerId,e.TargetType,e.Origin,e.ReachedCombat);
             if(f is MinionDiedFact death) return new MinionDiedFact(f.Sequence,f.Turn,f.ControllerId,f.ActiveControllerId,Visible(death.EntityId),death.Definition,
-                death.Definition.ReadDefinition(),death.OriginKnown?death.StartedInDeck:(bool?)null,death.Incarnation,death.FromPlayId,death.PlayedTurn,death.IsTreant,death.CostAtDeath,
+                death.Definition.ReadDefinition(),death.OriginKnown?death.StartedInDeck:(bool?)null,death.Incarnation,death.FromPlayId,death.PlayedTurn,death.IsTreant,death.CostAtDeath,death.HadDeathrattle,death.HeraldFactor,
                 Visible(death.SourceId),death.SourceControllerId,death.Cause,death.CastId,death.ResolutionId,death.FatalDamageSequence);
             if(f is ControlChangedFact control) return new ControlChangedFact(f.Sequence,f.Turn,f.ControllerId,f.ActiveControllerId,Visible(control.EntityId),control.FromIncarnation,control.ToIncarnation,
                 control.FromControllerId,control.ToControllerId,Visible(control.SourceId),control.SourceControllerId,control.CastId,control.ResolutionId);

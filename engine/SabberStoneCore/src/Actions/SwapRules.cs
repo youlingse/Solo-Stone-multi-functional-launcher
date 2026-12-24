@@ -129,7 +129,39 @@ namespace SabberStoneCore.Actions
                 if (hand.Any(card => card.Card.Shatter != null)) ShatterRules.StabilizeHand(hand.Controller);
         }
 
-        private static void TransferController(IPlayable card, Controller receiver)
+        public static void ExchangeHands(Controller owner)
+        {
+            var opponent = owner.Opponent;
+            var outgoing = owner.HandZone.ToArray();
+            var incoming = opponent.HandZone.ToArray();
+            using var first = owner.HandZone.BeginCardStateMutation();
+            using var second = opponent.HandZone.BeginCardStateMutation();
+            foreach (var card in outgoing) owner.HandZone.Remove(card);
+            foreach (var card in incoming) opponent.HandZone.Remove(card);
+            foreach (var card in outgoing) TransferController(card, opponent);
+            foreach (var card in incoming) TransferController(card, owner);
+            foreach (var card in incoming) Generic.AddHandPhase(owner, card);
+            foreach (var card in outgoing) Generic.AddHandPhase(opponent, card);
+            owner.Game.AuraUpdate();
+        }
+
+        internal static void TransferHandCard(IPlayable card, Controller receiver, IEntity source, IPlayable exchange = null)
+        {
+            var sender = card.Controller;
+            using var senderMutation = sender.HandZone.BeginCardStateMutation();
+            using var receiverMutation = receiver.HandZone.BeginCardStateMutation();
+            using var temporaryTransfer = TemporaryRules.PreserveHandTransfer(card);
+            if (card.OngoingEffect is Auras.AdaptiveCostEffect costEffect) costEffect.Remove();
+            sender.HandZone.RemoveForTrade(card);
+
+            if (exchange != null) TransferHandCard(exchange, sender, source);
+
+            using var historyTransfer = sender.Game.Facts.CardTransfer(card, sender.Id, Zone.HAND, source);
+            TransferController(card, receiver);
+            Generic.AddHandPhase(receiver, card);
+        }
+
+        internal static void TransferController(IPlayable card, Controller receiver)
         {
             card.Controller = receiver;
             card[GameTag.CONTROLLER] = receiver.PlayerId;

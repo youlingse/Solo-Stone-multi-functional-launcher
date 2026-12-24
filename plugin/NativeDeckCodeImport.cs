@@ -18,6 +18,7 @@ internal sealed class DeckCodeRefusal : Exception
 internal sealed class DeckCodePlan
 {
     internal string Hero, Name;
+    internal bool IsClassic, IsWild;
     internal List<string> Cards = new List<string>();
     internal List<LocalSideboard> Sideboards = new List<LocalSideboard>();
     // Copies the code held (main deck plus sideboards) and what became of the ones that were not kept.
@@ -27,8 +28,6 @@ internal sealed class DeckCodePlan
 
 internal static class NativeDeckCodeImport
 {
-    // Wild-only cards are not imported today: the usable set follows the profile ledger, which PR #136 decides (owner ruling 3).
-
     // 32 UTF-16 code units, the limit LocalShop.ValidateDeck puts on a saved deck name (not 32 visible characters).
     internal const int NameLength = 32;
     private const int MaximumCodeCopies = 200; // a real code holds at most 40 main cards plus a few sideboard cards
@@ -38,6 +37,12 @@ internal static class NativeDeckCodeImport
     // (Deathwing, Worldbreaker) is a collectible hero card in the engine data, the ledger and the editor, so it is usable too.
     internal static bool Usable(string id) => id != null && Known(id) && Cards.FromId(id).Collectible
         && (LocalDecks.IsCustomCard(id) || LocalProfile.KnownLedgerCard(id) && LocalShop.IsStandardCard(Cards.FromId(id)));
+
+    // Check collectibility and ledger membership before importing Wild collection cards. A saved deck with a card missing
+    // from the ledger can occupy a slot while hidden by LocalProfile.VisibleDrafts. Fabled companions ride with their primary.
+    internal static bool WildUsable(string id) => LocalDecks.IsLegalWildCard(id) && (LocalDecks.IsWildCollectionCard(id)
+        ? Known(id) && Cards.FromId(id).Collectible && LocalProfile.KnownLedgerCard(id)
+        : Usable(id));
 
     private static bool Known(string id)
     {
@@ -62,10 +67,21 @@ internal static class NativeDeckCodeImport
         }
     }
 
+    internal static bool AllowClassicClipboardGate(bool classicSupported, bool isCollectionScene, bool isClassicFormat,
+        string alertMessage, string classicInvalidMessage, bool heroUnlocked, bool duplicateEditedDeck) =>
+        classicSupported && isCollectionScene && isClassicFormat
+        && !string.IsNullOrEmpty(classicInvalidMessage)
+        && string.Equals(alertMessage, classicInvalidMessage, StringComparison.Ordinal)
+        && heroUnlocked && !duplicateEditedDeck;
+
     internal static DeckCodePlan Plan(string hero, string codeName, string fallbackName,
-        IEnumerable<(string id, int qty)> main, IEnumerable<(string owner, string id, int qty)> side)
+        IEnumerable<(string id, int qty)> main, IEnumerable<(string owner, string id, int qty)> side, bool classic = false, bool wild = false)
     {
-        if (hero == null || !LocalDecks.PlayerHeroes.Contains(hero))
+        if (classic && LocalDecks.ClassicStarters.Count == 0)
+            throw new DeckCodeRefusal(DeckCodeRefusalReason.NoUsableCards, "Classic is unavailable on this client.");
+        if (wild && !LocalDecks.WildEnabled)
+            throw new DeckCodeRefusal(DeckCodeRefusalReason.NoUsableCards, "Wild is unavailable on this client.");
+        if (hero == null || !(classic ? LocalDecks.ClassicHeroes : LocalDecks.PlayerHeroes).Contains(hero))
             throw new DeckCodeRefusal(DeckCodeRefusalReason.UnsupportedClass, "This deck code is for a class SoloStone does not have.");
         var mainRows = (main ?? Enumerable.Empty<(string, int)>()).ToList();
         var sideRows = (side ?? Enumerable.Empty<(string, string, int)>()).ToList();
@@ -74,7 +90,7 @@ internal static class NativeDeckCodeImport
             throw new DeckCodeRefusal(DeckCodeRefusalReason.Malformed, "This deck code is damaged.");
         if (mainRows.Sum(row => row.qty) == 0)
             throw new DeckCodeRefusal(DeckCodeRefusalReason.Empty, "This deck code holds no cards.");
-        var plan = new DeckCodePlan { Hero = hero, CodeCards = (int)total, Name = Name(hero, codeName, fallbackName) };
+        var plan = new DeckCodePlan { Hero = hero, IsClassic = classic, IsWild = wild, CodeCards = (int)total, Name = Name(hero, codeName, fallbackName) };
         var heroClass = LocalDecks.HeroClass(hero);
 
         // 1. Usable, class-legal cards in code order. Fabled companions are never listed: each primary brings its own.
@@ -88,7 +104,10 @@ internal static class NativeDeckCodeImport
                     if (!mainRows.Any(other => other.id != null && other.qty > 0 && LocalDecks.FabledBundle(other.id).Contains(row.id))) plan.Unusable++;
                     continue;
                 }
-                if (!Usable(row.id) || LocalDecks.IsUnsupportedSideboardOwner(row.id)) { plan.Unusable++; continue; }
+                bool usable = classic ? LocalDecks.IsLegalClassicCard(row.id)
+                    : wild ? WildUsable(row.id) && !LocalDecks.IsUnsupportedSideboardOwner(row.id)
+                    : Usable(row.id) && !LocalDecks.IsUnsupportedSideboardOwner(row.id);
+                if (!usable) { plan.Unusable++; continue; }
                 if (!LocalDecks.IsAllowedInDeck(Cards.FromId(row.id), heroClass)) { plan.WrongClass++; continue; }
                 legal.Add(row.id);
             }
@@ -98,7 +117,7 @@ internal static class NativeDeckCodeImport
         var perGroup = new Dictionary<string, int>(StringComparer.Ordinal);
         foreach (string id in legal)
         {
-            string group = LocalCardCatalog.CopyGroup(id);
+            string group = LocalCardCatalog.DeckCopyGroup(id);
             perGroup.TryGetValue(group, out int copies);
             if (copies + 1 > CopyLimit(id) || !RunesFit(kept, id, heroClass)) { plan.OverLimit++; continue; }
             perGroup[group] = copies + 1;
@@ -130,9 +149,11 @@ internal static class NativeDeckCodeImport
         {
             var wanted = owner.SelectMany(row => Enumerable.Repeat(row.id, row.qty)).ToList();
             var board = new List<string>();
-            if (owner.Key.Length > 0 && ids.Contains(owner.Key) && LocalDecks.HasModelledSideboard(owner.Key))
+            if (!classic && owner.Key.Length > 0 && ids.Contains(owner.Key) && LocalDecks.HasModelledSideboard(owner.Key))
                 foreach (string id in wanted)
-                    if (id != null && LocalDecks.SideboardEligible(owner.Key, id) && board.Count < LocalDecks.SideboardSlotCount(owner.Key)) board.Add(id);
+                    // Drop unsupported picks here so one invalid sideboard cannot prevent saving the main deck.
+                    if (id != null && LocalDecks.SideboardEligible(owner.Key, id) && (!wild || WildUsable(id))
+                        && board.Count < LocalDecks.SideboardSlotCount(owner.Key)) board.Add(id);
             bool accepted = board.Count > 0 && FitsSideboard(ids, owner.Key, board);
             if (accepted) plan.Sideboards.Add(new LocalSideboard { Source = owner.Key, Cards = board });
             plan.SideboardCardsDropped += wanted.Count - (accepted ? board.Count : 0);

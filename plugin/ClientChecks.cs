@@ -18,6 +18,7 @@ internal static class ClientChecks
     internal const int ExitStuck = ExitBlocked;
 #endif
     internal enum Step { Waiting, Passed, Failed, Stuck }
+    internal static bool LoanerBindingsAvailable { get; private set; } = true;
 
     private static string reports, runId;
     private static ManualLogSource log;
@@ -52,9 +53,24 @@ internal static class ClientChecks
         reports = reportsFolder; runId = run; log = logger;
         ClientCheckReport.Write(reports, runId, ClientCheckReport.Held, "bindings", null);
         rows = ClientBindings.ReadRows(typeof(ClientChecks).Assembly.GetManifestResourceStream(ClientBindings.Resource));
+        if (MacHost.IsMacOS)
+            rows = rows.Where(r => !r.Contains("\tUnityTouchScreenService\t") && !r.Contains("\tPowerSource\t")).ToArray();
         var planted = new List<string>();
         ReadPlant(reports, ref planted);
-        var missing = ClientBindings.Missing(rows.Concat(planted), RunningClient());
+        var features = ClientBindings.ReadRows(typeof(ClientChecks).Assembly.GetManifestResourceStream("classic-bindings.txt"))
+            .Concat(ClientBindings.ReadRows(typeof(ClientChecks).Assembly.GetManifestResourceStream("loaner-bindings.txt"))).ToArray();
+        LoanerBindingsAvailable = true;
+        var missing = ClientBindings.CheckFeatures(rows.Concat(planted), RunningClient(), features, (feature, reason) => {
+            if (feature == "recipes") ClassicCompatibility.Recipes = false;
+            else if (feature == "decoration") ClassicCompatibility.Decorations = false;
+            else if (feature == "loaner")
+            {
+                LoanerBindingsAvailable = false;
+                log.LogWarning("CLIENT_CHECK loaner view unavailable: " + reason);
+            }
+            else ClassicCompatibility.Disable(reason);
+            if (feature != "loaner") log.LogWarning("CLIENT_CHECK Classic " + feature + " unavailable: " + reason);
+        });
         log.LogInfo("CLIENT_CHECK bindings rows=" + rows.Length + " missing=" + missing.Count);
         if (missing.Count == 0) return null;
         foreach (string target in missing) log.LogFatal("CLIENT_CHECK missing " + target);
@@ -98,7 +114,7 @@ internal static class ClientChecks
         ClientCheckReport.Write(reports, runId, ClientCheckReport.Held, "cards", null);
     }
 
-    internal static Step Tick(float now)
+    internal static Step Tick(float now, Action initializeGameplay)
     {
         if (!armed) return Step.Waiting;
         if (!GameDbf.IsLoaded || DefLoader.Get() == null || !DefLoader.Get().HasLoadedEntityDefs() || GameDbf.GetIndex() == null)
@@ -111,6 +127,18 @@ internal static class ClientChecks
         armed = false;
         // GameDbfIndex answers null for an unknown id. DefLoader.GetEntityDef would raise a client fatal error for one.
         var index = GameDbf.GetIndex();
+#if ENGINE_SOURCE
+        ClassicCompatibility.CheckCatalog(() => {
+            string status = InstalledClassicCatalog.Configure(Path.Combine(Path.GetDirectoryName(reports), "cache", "classic"));
+            log.LogInfo("CLIENT_CHECK Classic " + status);
+        });
+        if (!ClassicCompatibility.Enabled) {
+            SabberStoneCore.Loader.InstalledClassicDefinitions.Disable();
+            log.LogWarning("CLIENT_CHECK Classic unavailable: " + ClassicCompatibility.UnavailableReason);
+        }
+#endif
+        initializeGameplay();
+        ClientBridge.InstallNpcWorld();
         var pool = LocalCardCatalog.ActivePoolIds();
         if (plantedCard != null) pool = pool.Concat(new[] { plantedCard }).ToArray();
         if (pool.Count == 0) return Refuse("cards", "This SoloStone build has no card pool.");

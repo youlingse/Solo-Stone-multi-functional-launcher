@@ -75,6 +75,7 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 		_wl_WEAPON_ANOTHERCLASS,
 		_wr_WEAPON_ANOTHERCLASS,
 		HEISTBARON_TOGWAGGLE,
+		SECRET_CAST,
 	}
 
 	public class DiscoverTask : SimpleTask
@@ -156,7 +157,14 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 		{
 			Card[][] cardsToDiscover;
 			ChoiceAction choiceAction;
-			var pool = Cards.RandomPool(game, PoolDestination.Hand, source);
+			var pool = Cards.RandomPool(game, PoolDestination.Hand, source, controller);
+
+			// Direct-summon Discover types summon the picked card, so they must use the summon pool;
+			// a hand pool would offer Colossal minions whose battlefield form is prohibited (#225).
+			// Legacy pools keep their frozen hand-pool draws.
+			if (!pool.Legacy && _discoverType is DiscoverType.SIX_COST_SUMMON
+				or DiscoverType.COST_8_MORE_SUMMON or DiscoverType.LEGENDARY_MINIONS)
+				pool = Cards.RandomPool(game, PoolDestination.Summon, source, controller);
 
 			// Sets of cards to discover.
 			if (_discoverType != DiscoverType.INVALID)
@@ -244,6 +252,17 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 			while (semanticChoice.NextChoice != null) semanticChoice = semanticChoice.NextChoice;
 			if (_discoverType == DiscoverType.OP_DECK || _discoverType == DiscoverType.OP_DECK_MINION)
 				foreach (int offer in semanticChoice.Choices) PayloadRules.MarkCopy(controller.Opponent, game.IdEntityDic[offer]);
+			if (_discoverType == DiscoverType.DIED_THIS_GAME)
+			{
+				var deaths = game.HistoryFacts.Query.FriendlyDeaths(controller.Id);
+				foreach (int offer in semanticChoice.Choices)
+				{
+					var offered = game.IdEntityDic[offer];
+					if (!HeraldRules.IsSoldier(offered.Card)) continue;
+					var death = deaths.First(f => f.Definition.ReadDefinition().IsSameCardAs(offered.Card));
+					HeraldRules.PreserveTier(death, offered);
+				}
+			}
 			if (IsDiscover) game.Facts.MarkDiscover(semanticChoice);
 			semanticChoice.HistoryOptionResolution = _discoverType == DiscoverType.BRANCHING_PATHS
 				|| _discoverType == DiscoverType.ELEMENTAL_INVOCATION;
@@ -373,8 +392,9 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 					return cardSets;
 				}
 				case DiscoverType.SECRET:
+				case DiscoverType.SECRET_CAST:
 				{
-					choiceAction = ChoiceAction.HAND;
+					choiceAction = discoverType == DiscoverType.SECRET_CAST ? ChoiceAction.CAST : ChoiceAction.HAND;
 					CardClass classForSecret =
 						controller.BaseClass == CardClass.PALADIN
 						|| controller.BaseClass == CardClass.MAGE
@@ -569,8 +589,8 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 					choiceAction = ChoiceAction.SUMMON;
 					Card[][] cardSets =
 					{
-						controller.GraveyardZone.Where(p => p.ToBeDestroyed && p.Card.Type == CardType.MINION)
-							.Select(p => p.Card).ToArray()
+						controller.Game.HistoryFacts.Query.FriendlyDeaths(controller.Id)
+							.Select(death => death.Definition.ReadDefinition()).ToArray()
 					};
 					return cardSets;
 				}
@@ -619,11 +639,11 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 		// The class side of a class pool. Legacy replays keep the frozen predicate verbatim.
 		private static IEnumerable<Card> ClassPart(MatchRandomPool pool, CardClass heroClass) => pool.Legacy
 			? Cards.FormatTypeClassCards(pool.LegacyFormat)[heroClass].Where(p => (p.Class == heroClass || heroClass == CardClass.DEATHKNIGHT && p[GameTag.MULTIPLE_CLASSES] != 0) && !p.IsQuest)
-			: pool.ClassOnly(heroClass).Where(p => !p.IsQuest);
+			: pool.ClassOnly(heroClass);
 
 		private static IEnumerable<Card> TriClassPart(MatchRandomPool pool, CardClass cls) => pool.Legacy
 			? Cards.FormatTypeClassCards(pool.LegacyFormat)[cls].Where(p => (p.Class == cls || p.MultiClassGroup != 0) && !p.IsQuest)
-			: pool.ClassOnly(cls).Where(p => !p.IsQuest);
+			: pool.ClassOnly(cls);
 
 		private Card[][] GetTriClass(MatchRandomPool pool, CardClass class1, CardClass class2, CardClass class3)
 		{
@@ -646,7 +666,11 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 				: pool.NonClass(heroClass);
 			IEnumerable<Card> nonClassCards = filter.Invoke(nonClassSide);
 			IEnumerable<Card> classCards = filter.Invoke(ClassPart(pool, heroClass));
-			return new[] {nonClassCards.ToArray(), classCards.ToArray()};
+			// Modern pools offer one flat bucket: class and neutral candidates weigh the same (#707). A legacy
+			// pool keeps its frozen 2-bucket split, whose 4x class weighting lives in GetChoices.
+			return pool.Legacy
+				? new[] {nonClassCards.ToArray(), classCards.ToArray()}
+				: new[] {CardIdentity.Distinct(nonClassCards.Concat(classCards).ToArray())};
 		}
 
 		private Card[][] GetAnotherClassWeapons(CardClass myClass, MatchRandomPool pool)
@@ -690,23 +714,32 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 			if (criteria.CardClass == CardClass.INVALID || criteria.CardClass == CardClass.OP_CLASS)
 			{ // Use the player's Class
 				IReadOnlyList<Card> allCards = pool.ClassAndNeutral(cls);
-				List<Card> classCards = new List<Card>();
-				List<Card> neutralCards = new List<Card>();
-				foreach (Card card in allCards)
+				// Modern pools offer one flat bucket: class and neutral candidates weigh the same (#707). A legacy
+				// pool keeps its frozen 2-bucket split, whose 4x class weighting lives in GetChoices.
+				if (!pool.Legacy)
 				{
-					if (!criteria.Evaluate(card)) continue;
-
-					if (pool.Legacy ? card.Class == cls || cls == CardClass.DEATHKNIGHT && card[GameTag.MULTIPLE_CLASSES] != 0 : pool.InClass(card, cls))
-						classCards.Add(card);
-					else
-						neutralCards.Add(card);
+					cards = new[] {CardIdentity.Distinct(allCards.Where(criteria.Evaluate).ToArray())};
 				}
-
-				cards = new[]
+				else
 				{
-					neutralCards.ToArray(),
-					classCards.ToArray()
-				};
+					List<Card> classCards = new List<Card>();
+					List<Card> neutralCards = new List<Card>();
+					foreach (Card card in allCards)
+					{
+						if (!criteria.Evaluate(card)) continue;
+
+						if (card.Class == cls || cls == CardClass.DEATHKNIGHT && card[GameTag.MULTIPLE_CLASSES] != 0)
+							classCards.Add(card);
+						else
+							neutralCards.Add(card);
+					}
+
+					cards = new[]
+					{
+						neutralCards.ToArray(),
+						classCards.ToArray()
+					};
+				}
 			}
 			else if
 				(criteria.CardClass == CardClass.ANOTHER_CLASS)
@@ -722,7 +755,9 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 						matching.Add(card);
 				}
 
-				cards = new[] {matching.ToArray(), new Card[0]};
+				cards = pool.Legacy
+					? new[] {matching.ToArray(), new Card[0]}
+					: new[] {CardIdentity.Distinct(matching.ToArray())};
 			}
 			else
 			{	// Use the given class criterion
@@ -737,7 +772,9 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 						classCards.Add(card);
 				}
 
-				cards = new[] {classCards.ToArray(), new Card[0]};
+				cards = pool.Legacy
+					? new[] {classCards.ToArray(), new Card[0]}
+					: new[] {CardIdentity.Distinct(classCards.ToArray())};
 			}
 
 			pool.DiscoverMemo.TryAdd((criteria, cls), cards);
@@ -745,7 +782,8 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 			return cards;
 		}
 
-		// 2 Sets means Class cards / Neutral cards.
+		// 1 Set is a flat modern pool (class and neutral weigh the same, #707).
+		// 2 Sets means Class cards / Neutral cards (legacy pools keep their 4x class weighting).
 		// 3 Sets means Tri-Class discovers. (Gangs)
 		public static Card[] GetChoices(Card[][] cardsToDiscover, int numberOfChoices, Util.DeepCloneableRandom rnd, bool byIdentity = true)
 		{
@@ -776,15 +814,18 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 					}
 					break;
 				case 2:
-					int classCount = cardsToDiscover[1].Length;
-					int neutralCount = cardsToDiscover[0].Length;
-					numberOfChoices = Math.Min(numberOfChoices, neutralCount + classCount);
-					// Never ask for more choices than there are different cards (a reprint is the same card).
-					numberOfChoices = Math.Min(numberOfChoices, cardsToDiscover[0].Concat(cardsToDiscover[1]).Distinct(sameCard).Count());
-					result = new Card[numberOfChoices];
-					for (int i = 0; i < result.Length; i++)
-					{
-						int roll = rnd.Next(neutralCount + (classCount << 2));
+						// Flat 1x weighting when byIdentity (modern match pools, #707); a legacy pool keeps its
+						// frozen 4x class weighting (classCount << 2).
+						int classWeight = byIdentity ? 1 : 4;
+						int classCount = cardsToDiscover[1].Length;
+						int neutralCount = cardsToDiscover[0].Length;
+						numberOfChoices = Math.Min(numberOfChoices, neutralCount + classCount);
+						// Never ask for more choices than there are different cards (a reprint is the same card).
+						numberOfChoices = Math.Min(numberOfChoices, cardsToDiscover[0].Concat(cardsToDiscover[1]).Distinct(sameCard).Count());
+						result = new Card[numberOfChoices];
+						for (int i = 0; i < result.Length; i++)
+						{
+							int roll = rnd.Next(neutralCount + classCount * classWeight);
 						Card pick;
 						if (roll < neutralCount)
 							pick = cardsToDiscover[0][rnd.Next(cardsToDiscover[0].Length)];

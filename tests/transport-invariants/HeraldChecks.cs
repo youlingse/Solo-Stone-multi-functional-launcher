@@ -65,12 +65,12 @@ internal static class HeraldChecks
             "#192: a tier 2 Soldier returned to hand shows its printed definition again and keeps the current variant");
         p.UsedMana = 0;
         session.Process(PlayCardTask.Any(p, bounced)); session.Flush();
-        Check(bounced.Zone == p.BoardZone && bounced[HeraldRules.RealizedFactor] == 4 && Shows(session, bounced, 4)
-            && session.Client.Entities[bounced.Id].Get(TextVariant) == 2, "#192: replayed from hand it shows the current tier as its own stats");
-        var soldier = p.BoardZone.Last();
+        Check(bounced.Zone == p.BoardZone && bounced[HeraldRules.RealizedFactor] == 1 && Shows(session, bounced, 1)
+            && session.Client.Entities[bounced.Id].Get(TextVariant) == 2, "#192/#553: replay shows printed stats and the current text variant");
+        var soldier = top;
         g.PowerHistory.Last.Clear(); soldier.Silence(); g.DeathProcessingAndAuraUpdate(); session.Flush();
-        Check(session.Client.Entities[soldier.Id].Get(GameTag.TAG_SCRIPT_DATA_NUM_1) == 0,
-            "Silence publishes explicit zero magnitude");
+        Check(session.Client.Entities[soldier.Id].Get(GameTag.TAG_SCRIPT_DATA_NUM_1) == soldier.Card[GameTag.TAG_SCRIPT_DATA_NUM_1],
+            "#275: Silence restores the printed magnitude");
         Check(soldier[HeraldRules.RealizedFactor] == 0 && Shows(session, soldier, 1),
             "#192: Silence resets an upgraded Soldier to its printed stats and printed definition");
         g.PowerHistory.Last.Clear(); soldier = (Minion)Generic.ChangeEntityBlock(p, soldier, Cards.FromId("CS2_182"), true); session.Flush();
@@ -125,7 +125,7 @@ internal static class HeraldChecks
                 + "; zone=" + hidden.Zone.Type);
         CrossClass("priest", "test-standard-batch-2-rogue", new[] { ("CATA_785", CardClass.ROGUE), ("CATA_525", (CardClass)14), ("CATA_722", CardClass.ROGUE) }, CardClass.ROGUE);
         CrossClass("priest", "mage", new[] { ("CATA_785", CardClass.ROGUE), ("CATA_722", CardClass.INVALID) }, CardClass.INVALID);
-        Console.WriteLine("PASS transport Herald: class substitution, scaled stats/magnitude, blocked unqualified amount, Silence/transform zero clears, hidden hand");
+        Console.WriteLine("PASS transport Herald: class substitution, scaled stats/magnitude, printed Silence magnitude, transform clears, hidden hand");
     }
 
     // The client's definition stats (DefTags/ChangeDef, else printed) are the printed stats times the factor, and the entity's own
@@ -136,9 +136,13 @@ internal static class HeraldChecks
     {
         var client = session.Client.Entities[minion.Id];
         factor = Math.Max(1, factor);
+        bool costOk = !HeraldRules.IsSoldier(minion.Card)
+            || (client.Def.GetValueOrDefault((int)GameTag.COST, minion.Card.Cost) == minion.Card.Cost * factor
+                && client.Get(GameTag.COST) == minion.Cost);
         return client.Def.GetValueOrDefault((int)GameTag.ATK, minion.Card.ATK) == minion.Card.ATK * factor
             && client.Def.GetValueOrDefault((int)GameTag.HEALTH, minion.Card.Health) == minion.Card.Health * factor
-            && client.Get(GameTag.ATK) == minion.AttackDamage && client.Get(GameTag.HEALTH) == minion.BaseHealth;
+            && client.Get(GameTag.ATK) == minion.AttackDamage && client.Get(GameTag.HEALTH) == minion.BaseHealth
+            && costOk;
     }
 
     // Contract: the entity carries its own source-aware class; the CONTROLLER (the only tag the native text builder reads)

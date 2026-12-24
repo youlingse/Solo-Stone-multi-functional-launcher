@@ -15,6 +15,8 @@ using static Core2026Proof;
 
 internal static class QuestLifecycleProof
 {
+    private static void Check(bool value, string message) => Core2026Proof.Check(value, message);
+
     internal static Game Fixture(bool history = true)
     {
         var game = new Game(new GameConfig { RandomSeed = 19, StartPlayer = 1, Shuffle = false,
@@ -60,6 +62,24 @@ internal static class QuestLifecycleProof
                 "automatic quest uses normal installation state");
         }
         Console.WriteLine("PASS automatic quest reveal: cast-it effect; modern/legacy; both seats");
+    }
+
+    // #556: Awaken the Makers (UNG_940) counts only its controller's Deathrattle summons.
+    [GroupProof("awaken-the-makers-quest")]
+    internal static void AwakenTheMakers()
+    {
+        var g = Fixture(); var p = g.Player1;
+        var quest = (Spell)Play(g, p, "UNG_940");
+        Check(quest.QuestProgress == 0, "Awaken the Makers: the quest is installed");
+
+        var enemyToad = Summon(g.Player2, "LOE_046");
+        Check(quest.QuestProgress == 0 && enemyToad.Zone == g.Player2.BoardZone,
+            "Awaken the Makers: an opponent's Deathrattle summon does not advance the quest");
+
+        var toad = Summon(p, "LOE_046");
+        Check(quest.QuestProgress == 1 && toad.Zone == p.BoardZone,
+            "Awaken the Makers: a friendly Deathrattle summon advances the quest");
+        Console.WriteLine("PASS awaken-the-makers-quest: enemy summon ignored, friendly summon counts");
     }
 
     private static void RejectQuest(Game g, Controller p, string id) => RejectPlay(g, p, id);
@@ -213,10 +233,11 @@ internal static class QuestLifecycleProof
 
     private static void AutomaticPlacementCards()
     {
+        foreach (string active in new[] { "TLC_426", "TIME_700" })
         foreach (string id in new[] { "FP1_004", "GIL_634", "TRL_530", "DAL_141", "DAL_141ts" })
         {
             var g = Fixture(); var p = g.Player1;
-            Play(g, p, "TLC_426");
+            Play(g, p, active);
             foreach (string secret in Secrets.Take(4)) Play(g, p, secret);
             var candidate = Entity.FromCard(p, Cards.FromId(Secrets[4]), zone: p.DeckZone);
             var rng = g.Random.CaptureState();
@@ -320,9 +341,11 @@ internal static class QuestLifecycleProof
         RejectQuest(full, full.Player1, "TLC_426");
         var legacy = Fixture(); Play(legacy, legacy.Player1, "UNG_942");
         RejectQuest(legacy, legacy.Player1, "TLC_426");
-        foreach (string id in Secrets) Play(legacy, legacy.Player1, id);
-        Core2026Proof.Check(legacy.Player1.SecretZone.Count == 5 && legacy.Player1.SecretZone.Quest != null,
-            "legacy quest retains independent capacity");
+        foreach (string id in Secrets.Take(4)) Play(legacy, legacy.Player1, id);
+        RejectPlay(legacy, legacy.Player1, Secrets[4]);
+        RejectQuest(full, full.Player1, "UNG_942");
+        Core2026Proof.Check(legacy.Player1.SecretZone.Count == 4 && legacy.Player1.SecretZone.Quest != null
+            && legacy.Player1.SecretZone.IsFull, "legacy quest occupies one shared slot");
         AutomaticPlacement(); AutomaticPlacementCards(); RetainedSecret(); ModernLegendaryCondition();
         PinnedRule_RewardWaitsForHandSpace(false); PinnedRule_RewardWaitsForHandSpace(true);
         Console.WriteLine("PASS quest lifecycle");

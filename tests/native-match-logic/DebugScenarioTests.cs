@@ -107,8 +107,9 @@ internal static partial class Program
             var launch = OfflineGuard.ResolveHeldLaunch(@"LAB\HSNativeUIProbe", "LAB", root + @"\client\Hearthstone.exe",
                 LabTestPaths.LocalData,
                 new[] { "-hs-native-ui-run", RunA, "-hs-native-ui-lane", lane.ToString() }, false);
-            string path = launch.Reports + @"\debug-scenario"; // OfflineProbe startup uses launch.Reports.
-            Check(path == root + @"\reports\debug-scenario" && paths.Add(path),
+            string path = Path.Combine(launch.Reports, "debug-scenario");
+            string reports = MacHost.IsMacOS ? Path.Combine(root, "reports") : root + @"\reports";
+            Check(path == Path.Combine(reports, "debug-scenario") && paths.Add(path),
                 "scenario path follows the validated client lane, including unchanged lane 0: " + lane);
             Check(launch.RunId == RunA, "scenario launch run id stays lane-bound");
         }
@@ -247,11 +248,10 @@ internal static partial class Program
             Check(DebugScenario.Read(path, log.Add, null, RunA, true) == null && log.Count == 0, "missing file is no scenario");
             File.WriteAllText(path, "runId=" + RunA + "\nnpcDeckTop=EDR_260t\nnpcMana=10\n");
             var scenario = DebugScenario.Read(path, log.Add, null, RunA, true);
-            Check(scenario != null && File.Exists(path) && log.Any(line => line.StartsWith("DEBUG_SCENARIO armed")),
-                "armed scenario keeps its file until consumed");
+            Check(scenario != null && !File.Exists(path) && log.Any(line => line.StartsWith("DEBUG_SCENARIO armed")),
+                "reading claims and retires the armed scenario");
             Check(DebugScenario.LastOutcome.Status == "armed" && DebugScenario.LastOutcome.RunId == RunA
                 && DebugScenario.LastOutcome.Detail.Contains("npcDeckTop=EDR_260t"), "armed outcome is visible to tools and launch-bound");
-            scenario.Consume(log.Add);
             Check(!File.Exists(path) && Directory.GetFiles(root, "debug-scenario.applied-*").Length == 1
                 && DebugScenario.Read(path, log.Add, null, RunA, true) == null, "consumed file is renamed away and never applies twice");
 
@@ -293,7 +293,6 @@ internal static partial class Program
                     && log.Single().StartsWith("DEBUG_SCENARIO rejected, nothing applied"), "rejected: " + why + " -> " + string.Join("|", log));
                 Check(DebugScenario.LastOutcome.Status == "rejected" && DebugScenario.LastOutcome.RunId == runId
                     && log.Single().Contains(DebugScenario.LastOutcome.Detail), "rejection reason and run id exposed: " + why);
-                Thread.Sleep(5);   // distinct retired names
             }
             Rejected("runId=" + RunA + "\nnpcDeckTop=EDR_260t\nnpcMana=99\n", RunA, true, "invalid content", true);
             Rejected("npcMana=99\nrunId=" + RunA, RunA, true, "binding after invalid content", true);
@@ -307,6 +306,30 @@ internal static partial class Program
             Rejected("runId=" + RunA + "\nnpcDeckTop=EDR_260t\n", RunA, false, "test control is off");
             Rejected("runId=" + RunA + "\nnpcDeckTop=EDR_260t\n", null, true, "this launch has no run id");
             Check(log.Single().Contains("run id") , "no-run-id reason is logged");
+
+            // A writer can publish the next file while the claimed file is being parsed.
+            foreach (bool valid in new[] { true, false })
+            {
+                string replacement = "runId=" + RunA + "\nnpcMana=5\n";
+                File.WriteAllText(path, "runId=" + RunA + "\nnpcHand=CS2_182\n");
+                bool refused = false;
+                try
+                {
+                    DebugScenario.Read(path, null, _ => {
+                        Check(!File.Exists(path) && Directory.GetFiles(root, "debug-scenario.claimed-*").Length == 1,
+                            "file is claimed before card validation");
+                        File.WriteAllText(path, replacement);
+                        return valid;
+                    }, RunA, true);
+                }
+                catch (InvalidOperationException failure) when (failure.Message.StartsWith("Debug scenario refused: "))
+                { refused = true; }
+                Check(refused != valid && File.ReadAllText(path) == replacement
+                    && Directory.GetFiles(root, "debug-scenario.claimed-*").Length == 0,
+                    "retiring the claimed scenario preserves the next file on success or rejection");
+                Check(DebugScenario.Read(path, null, null, RunA, true)?.NpcMana == 5,
+                    "the replacement remains available to the next launch");
+            }
 
             // Boot: a file left by an earlier launch is deleted, never rejected into a match.
             File.WriteAllText(path, "runId=" + RunB + "\nnpcMana=5\n");

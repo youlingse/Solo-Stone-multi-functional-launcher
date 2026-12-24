@@ -11,9 +11,15 @@ namespace SoloStone
         public const string AppName = "SoloStone";
         public const string HowTitle = "How SoloStone works";
         public const string HowBody = "• Plays Hearthstone offline, on your PC.\r\n• Makes a separate copy of your Hearthstone. Your own install is only read, never changed.\r\n• Blocks the copy from the internet.";
-        public const string BeforeBody = "• Hearthstone is installed through Battle.net.\r\n• Battle.net and Hearthstone are closed.";
+        public const string BeforeBody = "• Hearthstone is installed through Battle.net.\r\n• Battle.net and Hearthstone are closed.\r\n• Choose Windows Firewall or AppContainer (Beta) before installing.";
         public const string LegalLine = "Includes no Hearthstone program files, art or sound. Card names and text belong to Blizzard (see NOTICE).";
         public const string FanNotice = "Unofficial fan project, not affiliated with Blizzard. Offline only; use at your own risk.";
+        public const string ProjectUrl = "https://github.com/KeyStarr/SoloStone";
+        public const string ProjectLinkText = "GitHub";
+        public const string FreeNoticePrefix = "SoloStone is a free, community-driven project (";
+        public const string FreeNoticeSuffix = "). It will never cost money or ask for payment — if someone sold this to you, you were scammed.";
+        public const string FreeNotice = FreeNoticePrefix + ProjectLinkText + FreeNoticeSuffix;
+        internal const string FreeNoticeWithUrl = FreeNoticePrefix + ProjectUrl + FreeNoticeSuffix;
         public const string FolderTitle = "Your Hearthstone folder";
         public const string FolderHint = "Not sure where it is? In Battle.net, open Hearthstone, click the gear next to Play, then Show in Explorer.";
         public const string FolderHelp = "Choose the folder where Hearthstone is installed. SoloStone only reads it.";
@@ -45,9 +51,37 @@ namespace SoloStone
         public const string SkipVersion = "Skip this version";
         public const string InstallUpdate = "Install this update";
         public const string RollBack = "Roll back";
+        public const string BackUpSaves = "Back up saves…";
+        public const string RestoreSaves = "Restore saves…";
+        public const string RestoreSavesTitle = "Restore saves";
         public const string RestoreBackup = "Restore backup";
+        public const string ChooseSaveBackup = "Choose a save backup to restore.";
+        public const string RestoreWarning = "Restoring this backup will replace your current saves and SoloStone settings. SoloStone will keep the replaced saves and settings in a separate folder next to the backups.";
+        public const string NoSaveBackups = "There is no verified backup to restore.";
+        public const string RestoringSaves = "Restoring your saves…";
+        public const string RestoreProfileWarning = "Restoring this profile will replace your current saves. SoloStone will keep your replaced saves in a separate folder next to the backups.";
+        public static string RestoreFileWarning(string path) => string.Equals(Path.GetExtension(path), ".xml", StringComparison.OrdinalIgnoreCase) ? RestoreProfileWarning : RestoreWarning;
+        public static string DefaultBackupFileName() => "SoloStone-saves-" + DateTime.Now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture) + ".zip";
+        public static string BackupLabel(SaveBackupInfo backup) {
+            DateTime when;
+            string time = DateTime.TryParse(backup.Utc, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.RoundtripKind, out when)
+                ? when.ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture) + " UTC" : backup.Id;
+            return time + (string.IsNullOrEmpty(backup.From) ? "" : ", SoloStone " + backup.From);
+        }
+        public const string UpgradeClient = "Update client copy…";
+        public const string UpgradeClientGo = "Update client copy";
+        public const string UpgradeClientNoRollback = "Upgrade without rollback";
+        public const string DeleteClientBackup = "Delete backup copy";
+        public static string DeleteClientBackupText(long bytes) => bytes > 0 ? DeleteClientBackup + " (frees ~" + ClientUpgrade.Gb(bytes) + ")" : DeleteClientBackup;
         public const string Uninstall = "Uninstall…";
-        public const string FixFirewall = "Reapply internet block";
+        public const string FixFirewall = "Repair firewall";
+        public const string Firewall = "Windows Firewall (recommended)";
+        public const string AppContainer = "AppContainer (Beta)";
+        public const string UseSandbox = "Use AppContainer (Beta)";
+        public const string UseFirewall = "Use Windows Firewall";
+        public const string ProtectionHelp = "Windows Firewall needs administrator approval and protects the copy even if opened directly. AppContainer needs no admin prompt and only protects games started through SoloStone.";
+        public const string SandboxHelp = "Opening Hearthstone.exe directly skips AppContainer. Existing firewall rules stay in place.";
         public const string UpdatesSwitch = "Check for updates";
         public const string PlayWarning = "I understand. Play with this client anyway.";
         public const string UninstallAsk = "Remove SoloStone and its copy of Hearthstone? Your own Hearthstone is not touched. Saves are kept unless you choose to delete them.";
@@ -61,7 +95,6 @@ namespace SoloStone
         public static string ReviewBody(string source, string target, bool updatesConfigured) =>
             "• Copy and check Hearthstone from " + source + " to " + target + ".\r\n"
             + "• Add offline files and give the copy separate Windows settings.\r\n"
-            + "• Block the copy in Windows Firewall. Allow the Windows permission prompt or SoloStone cannot start.\r\n"
             + (updatesConfigured ? "• If enabled, check GitHub for signed updates at launch. GitHub sees your internet address; SoloStone sends nothing else about you.\r\n" : "")
             + "Your Hearthstone folder, Battle.net and account stay unchanged. Your saves are kept when you uninstall.";
         public static string TestedLine(string tested) => "Latest client we tested with: " + (string.IsNullOrEmpty(tested) ? "unknown" : tested);

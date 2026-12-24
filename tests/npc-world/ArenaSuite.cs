@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
 using System.Linq;
 using SabberStoneCore.Model;
 
@@ -7,6 +9,44 @@ using SabberStoneCore.Model;
 // untouched, and the Arena matchmaker (determinism, record-weighted quality buckets, no repeat within a run, no rigging).
 internal static class ArenaSuite
 {
+    // Use fixed outcomes to isolate the queue from the strength of the player and pilot.
+    internal static void Schedules(string catalog, string output, int runs, bool pair)
+    {
+        var arena = ArenaDeckCatalog.Parse(File.ReadAllText(catalog));
+        var ranked = NpcDeckLibrary.Parse(Program.Data("decks-v1.json"));
+        var world = NpcWorld.Generate(new NpcWorldCatalogs(arena.MergeInto(ranked),
+            SkillCatalog.Parse(Program.Data("skills-v1.json")), PersonalityCatalog.Parse(Program.Data("personalities-v1.json")),
+            NpcNotables.Parse(Program.Data("notables-v1.json")), NpcNameTables.Parse(Program.Data("names-v1.json")),
+            NpcCosmeticPool.Parse(Program.Data("cosmetics-v1.json"))));
+        var queue = new ArenaMatchmaker(world, arena, null, SyntheticNpcWorld.StubProfile);
+        using (var writer = new StreamWriter(output))
+        {
+            writer.WriteLine("level,run,wins,losses,deck,hero,bucket,npc,skill,rating,notable,personality,taste,seed,style,tempo,control,tribal,discover,brewer");
+            foreach (var level in new[] { NpcDifficulties.Easy, NpcDifficulties.Medium, NpcDifficulties.Hard })
+            {
+                for (int run = 0; run < runs; run++)
+                {
+                    var decks = new List<string>();
+                    var npcs = new List<string>();
+                    int wins = 0, losses = 0;
+                    while (wins < 12 && losses < 3)
+                    {
+                        int i = wins + losses;
+                        var e = queue.Choose(new ArenaRequest(30000 + run, i, wins, losses, decks, npcs, level), pair, false);
+                        var traits = arena.Preferences(e.Deck);
+                        var fits = string.Join(",", Enum.GetValues(typeof(ArenaStyle)).Cast<ArenaStyle>().Skip(1)
+                            .Select(style => traits.Fit(style).ToString("F4", CultureInfo.InvariantCulture)));
+                        writer.WriteLine(FormattableString.Invariant($"{level.Id},{run},{wins},{losses},{e.Deck.Id},{e.Deck.Class},{arena.BucketOf(e.Deck.Id)},{e.Npc.Id},{e.Skill.Id},{e.Npc.HomeRating},{e.Npc.Notable},{e.Npc.PersonalityId},{e.Npc.Taste},{e.MatchSeed},{ArenaPreferences.Resolve(e.Npc)},{fits}"));
+                        decks.Add(e.Deck.Id);
+                        npcs.Add(e.Npc.Id);
+                        if (StableSeed.Index(StableSeed.Derive(run, i), 100) < (run % 2 == 0 ? 50 : 90)) wins++;
+                        else losses++;
+                    }
+                }
+            }
+        }
+    }
+
     internal static void Run()
     {
         var personalities = PersonalityCatalog.Parse(Program.Data("personalities-v1.json"));
@@ -16,9 +56,11 @@ internal static class ArenaSuite
         var skills = SkillCatalog.Parse(Program.Data("skills-v1.json"));
         var ranked = NpcDeckLibrary.Parse(Program.Data("decks-v1.json"));
         var casual = CasualDeckCatalog.Parse(Program.Data("casual-decks-v1.json"));
-        var arena = ArenaDeckCatalog.Parse(Program.Data("arena-decks-v1.json"));
+        var arenaData = NpcWorldJson.Object(NpcWorldJson.Parse(Program.Data("arena-decks-v1.json")));
+        var arena = ArenaDeckCatalog.Load(arenaData);
 
         Catalog(arena, ranked, casual);
+        CuratedDrafts(arena, arenaData);
         var merged = arena.MergeInto(casual.MergeInto(ranked));
         var rankedWorld = NpcWorld.Generate(new NpcWorldCatalogs(ranked, skills, personalities, notables, names, cosmetics));
         var world = NpcWorld.Generate(new NpcWorldCatalogs(merged, skills, personalities, notables, names, cosmetics));
@@ -26,9 +68,178 @@ internal static class ArenaSuite
         Pools(rankedWorld, casualWorld, world, ranked, merged, casual);
         var matchmaker = new ArenaMatchmaker(world, arena, null, SyntheticNpcWorld.StubProfile);
         Queue(world, arena, matchmaker);
+        Personalities(world, arena);
         HeroSkins(world, arena, cosmetics);
         ReplyTable(arena, matchmaker);
         Console.WriteLine("arena suite passed");
+    }
+
+    private static void DiscoverSources(ArenaDeckCatalog catalog)
+    {
+        var game = PassivitySuite.Fixture(10, "CAP_403");
+        SabberStoneCore.Model.Entities.Entity.FromCard(game.Player2, Cards.FromId("CS2_200"), zone: game.Player2.DeckZone);
+        var spell = game.Player1.HandZone.Single();
+        Program.Require(game.Process(game.Player1.Options().First(t => t.Source == spell)) && game.Player1.Choice != null,
+            "Frame Job opens an enemy deck choice");
+        var pilot = new GoldenPilot(NpcCatalog.All[0], PassivitySuite.Plan());
+        pilot.Options.FairViewFactory(game, 1, 71, DeckStyle.Control);
+        var inputs = pilot.PublicInputs;
+        Program.Require(inputs.DiscoverSource == "CAP_403" && inputs.Offered.Count == 2, "pending Frame Job offers");
+        foreach (string id in new[] { inputs.DiscoverSource, "TLC_365", "TLC_462", "TLC_483" })
+        {
+            var deck = catalog.Library.Decks.First(d => d.ExpandedCardIds().Contains(id));
+            // Make both offers valuable so a false positive cannot pass by scoring zero.
+            var prefs = new ArenaPreferences(deck, null, null, inputs.Offered.Select(o => o.Value).ToArray());
+            Program.Require(inputs.Offered.All(o => prefs.For(ArenaStyle.Discover).DiscoverBonus(o.Value, id) == 0),
+                "no friendly offer preference for " + id);
+        }
+    }
+
+    private static void Personalities(NpcWorld world, ArenaDeckCatalog catalog)
+    {
+        var filtered = catalog.Keep(_ => true);
+        foreach (var deck in catalog.Library.Decks)
+        {
+            var before = catalog.Preferences(deck);
+            var after = filtered.Preferences(deck);
+            Program.Require(before.Fit(ArenaStyle.Brewer) == after.Fit(ArenaStyle.Brewer), "boot keeps synergy " + deck.Id);
+        }
+        var food = filtered.Library.Decks.First(d => d.ExpandedCardIds().Contains("TLC_830"));
+        var opening = new MulliganView(new[] { new MulliganCard(1, "CS2_231", 1), new MulliganCard(2, "TLC_822", 2) },
+            false, food.ExpandedCardIds(), SabberStoneCore.Enums.CardClass.MAGE);
+        foreach (var source in new[] { catalog, filtered })
+            Program.Require(source.Preferences(food).For(ArenaStyle.Brewer).Opening(opening, AutoDeckPlan.Derive(food),
+                new List<int> { 1 }).Contains(2), "boot keeps Beast Ladder support");
+
+        var classic = new ArenaMatchmaker(world, ArenaDeckCatalog.Parse(Program.Data("arena-classic-decks-v1.json")));
+        for (int seed = 0; seed < 12; seed++)
+        {
+            var request = new ArenaRequest(seed, 0, 0, 0, null, null);
+            var encounter = classic.Choose(request);
+            Program.Require(encounter.Profile.Arena == null && encounter.Npc == classic.Choose(request, false, false).Npc,
+                "Classic Arena retains its original pilot and opponent");
+        }
+        DiscoverSources(filtered);
+        var queue = new ArenaMatchmaker(world, filtered);
+        var styles = new HashSet<ArenaStyle>();
+        int switched = 0;
+        for (int seed = 0; seed < 240; seed++)
+        {
+            var level = new[] { NpcDifficulties.Easy, NpcDifficulties.Medium, NpcDifficulties.Hard }[seed % 3];
+            var request = new ArenaRequest(70000 + seed, seed / 3 % 12, seed / 3 % 12, 0, null, null, level);
+            var baseline = queue.Choose(request, false, false);
+            var paired = queue.Choose(request, true, false);
+            var played = queue.Choose(request, false, true);
+            var styled = queue.Choose(request);
+            Program.Require(baseline.Deck == styled.Deck && baseline.MatchSeed == styled.MatchSeed &&
+                baseline.Skill.Id == styled.Skill.Id && baseline.Npc.Notable == styled.Npc.Notable &&
+                Math.Abs(styled.Rating - baseline.Rating) < 40, "pairing preserves the encounter stratum");
+            Program.Require(baseline.Npc == played.Npc && styled.Npc == paired.Npc &&
+                paired.Profile.Arena == null && baseline.Profile.Arena == null, "independent Arena controls");
+            if (baseline.Npc != styled.Npc) switched++;
+            foreach (var encounter in new[] { paired, styled })
+            {
+                var pilotProfile = encounter.WithReplyPrior(ReplyPrior.Arena).Profile;
+                var tuned = SkilledPilot.Tune(pilotProfile, null, SkilledVariant.NoReply);
+                Program.Require((tuned.SkillRollId ?? tuned.Id) == baseline.Profile.Id &&
+                    tuned.Id == encounter.Npc.Id, "Arena pairing preserves skill rolls and visible identity");
+            }
+            var style = ArenaPreferences.Resolve(styled.Npc);
+            styles.Add(style);
+            var profile = styled.WithReplyPrior(ReplyPrior.Arena).Profile;
+            Program.Require((profile.Arena?.Style ?? ArenaStyle.Neutral) == style &&
+                profile.Arena == styled.Profile.Arena && profile.WithFixes(profile.Fixes).Arena == profile.Arena &&
+                SkilledPilot.Tune(profile, null, SkilledVariant.NoReply).Arena == profile.Arena, "encounter keeps Arena preference");
+            var normal = NpcEncounterProfiles.Build(styled.Npc, styled.Deck, styled.Personality, styled.Skill);
+            Program.Require(normal.Arena == null, "ordinary profile unchanged");
+        }
+        Program.Require(switched > 0 && styles.Count == Enum.GetValues(typeof(ArenaStyle)).Length, "Arena preference coverage");
+
+        var view = PassivitySuite.View(PassivitySuite.Fixture(10, "CS2_231", "CS2_200"));
+        var plays = view.Actions.Where(a => a.Type == SabberStoneCore.Tasks.PlayerTasks.PlayerTaskType.PLAY_CARD)
+            .GroupBy(a => a.Source).Select(g => g.First()).ToArray();
+        Program.Require(plays.Length == 2, "two different playable minions");
+        TurnLine Line(int index, double score) => new TurnLine { State = view.Apply(plays[index]), Completed = true,
+            PublicBoardSafe = true, Value = score, Actions = new List<BotAction> { plays[index] } };
+        var best = Line(0, 20);
+        var other = Line(1, 17);
+        var preferred = view.Facts.Own.Hand.Single(c => c.EntityId == plays[1].Source).CardId;
+        var hint = new ArenaPlay(ArenaStyle.Tribal, new[] { preferred });
+        var lines = new List<TurnLine> { best, other };
+        TurnLine Pick() => hint.Pick(best, lines, view.Facts);
+        Program.Require(Pick() == best, "one tribal member alone cannot justify three points");
+        other.Value = 18.6;
+        Program.Require(Pick() == other && other.Value == 18.6 && best.Value == 20, "primary preference keeps scores");
+        other.Value = 18.4;
+        Program.Require(Pick() == best, "primary bonus is limited to 1.5");
+        var first = view.Facts.Own.Hand.Single(c => c.EntityId == plays[0].Source).CardId;
+        var brewer = new ArenaPlay(ArenaStyle.Brewer, new[] { preferred }, new[] { first });
+        var combo = Line(1, 17.1);
+        combo.Actions.Add(plays[0]);
+        var combos = new List<TurnLine> { best, combo };
+        Program.Require(brewer.Pick(best, combos, view.Facts) == combo, "setup before payoff earns the full bonus");
+        combo.Actions.Reverse();
+        Program.Require(brewer.Pick(best, combos, view.Facts) == best, "reversed sequence gets no combo bonus");
+        var questView = PassivitySuite.View(PassivitySuite.Fixture(10, "TLC_830", "CS2_171"));
+        var actions = questView.Actions.Where(a => a.Type == SabberStoneCore.Tasks.PlayerTasks.PlayerTaskType.PLAY_CARD)
+            .GroupBy(a => a.Source).Select(g => g.First()).OrderByDescending(a =>
+                QuestValue.IsQuest(questView.Facts.Own.Hand.Single(c => c.EntityId == a.Source).CardId)).ToList();
+        Program.Require(actions.Count == 2, "Quest and Beast playable");
+        TurnLine Sequence(List<BotAction> order) => new TurnLine {
+            State = questView.Apply(order[0]).Apply(order[1]), Actions = order,
+            Completed = true, PublicBoardSafe = true, Value = 20 };
+        var questFirst = Sequence(actions);
+        var beastFirst = Sequence(actions.AsEnumerable().Reverse().ToList());
+        foreach (var style in new[] { ArenaStyle.Tribal, ArenaStyle.Brewer })
+        {
+            var quest = new ArenaPlay(style, new[] { "CS2_171" }, new[] { "TLC_830" });
+            Program.Require(quest.Pick(beastFirst, new List<TurnLine> { beastFirst, questFirst }, questView.Facts) == questFirst,
+                "Quest before its trigger " + style);
+        }
+        var discover = new ArenaPlay(ArenaStyle.Discover, new[] { first }, null, id => id == preferred ? 1 : 0);
+        Program.Require(discover.DiscoverBonus(preferred, first) == 1 && discover.DiscoverBonus(preferred, null) == 0,
+            "only recognized Discover sources get offer preferences");
+        var early = Line(1, 20);
+        early.Actions.Add(plays[0]);
+        var late = Line(0, 20);
+        late.Actions.Add(plays[1]);
+        var orders = new List<TurnLine> { late, early };
+        var draw = new ArenaPlay(ArenaStyle.Discover, Array.Empty<string>(), drawCards: new[] { preferred });
+        Program.Require(hint.Pick(late, orders, view.Facts) == early &&
+            draw.Pick(late, orders, view.Facts) == early, "lead with tribe or draw on tied orders");
+        early.Value = 19.99;
+        Program.Require(hint.Pick(late, orders, view.Facts) == late &&
+            draw.Pick(late, orders, view.Facts) == late, "ordering cannot spend score");
+        var plan = PassivitySuite.Plan();
+        var hand = new MulliganView(new[] { new MulliganCard(10, first, 1), new MulliganCard(11, preferred, 3),
+            new MulliganCard(12, "GAME_005", 0), new MulliganCard(13, preferred, 5) }, true,
+            new[] { first, preferred }, SabberStoneCore.Enums.CardClass.MAGE);
+        Program.Require(brewer.Opening(hand, plan, new List<int> { 10 }).SequenceEqual(new[] { 10, 11 }),
+            "package support with early curve, never the coin or expensive duplicate");
+        Program.Require(!brewer.Opening(hand, plan, new List<int>()).Any(), "no unsupported slow keep");
+        Program.Require(new ArenaPlay(ArenaStyle.Discover, new[] { preferred }).Opening(hand, plan,
+            new List<int> { 10 }).SequenceEqual(new[] { 10, 11 }), "one affordable generator");
+        other.Value = 16.99;
+        Program.Require(Pick() == best, "outside the three-point band");
+        other.Value = 19;
+        other.PublicBoardSafe = false;
+        Program.Require(Pick() == best, "unsafe alternative");
+        other.PublicBoardSafe = true;
+        other.Survival = .9;
+        Program.Require(Pick() == best, "survival comparison");
+        other.Survival = null;
+        other.Completed = false;
+        Program.Require(Pick() == best, "partial line");
+        other.Completed = true;
+        best.UnverifiedWin = true;
+        Program.Require(Pick() == best, "uncertain win");
+        best.UnverifiedWin = false;
+        best.Value = 1000000;
+        Program.Require(Pick() == best, "terminal win");
+        best.Value = 20;
+        var pass = new TurnLine { Value = 19.5, Completed = true, PublicBoardSafe = true };
+        lines.Add(pass);
+        Program.Require(Pick() == best && hint.Pick(pass, lines, view.Facts) == pass, "pass boundary");
     }
 
     private static void Catalog(ArenaDeckCatalog arena, NpcDeckLibrary ranked, CasualDeckCatalog casual)
@@ -40,7 +251,6 @@ internal static class ArenaSuite
         Program.Require(arena.Buckets.Count == ArenaDeckCatalog.BucketCount && arena.Buckets.All(b => b.Count == 40), "five equal quality buckets");
         for (int b = 1; b < arena.Buckets.Count; b++)
             Program.Require(arena.Buckets[b].Min(d => arena.Quality[d.Id]) >= arena.Buckets[b - 1].Max(d => arena.Quality[d.Id]), "buckets ordered by quality");
-        Program.Require(arena.Decks.Select(d => d.Hero).Distinct().Count() >= 8, "Arena decks cover the classes");
         int built = 0;
         foreach (var entry in arena.Decks)
         {
@@ -56,6 +266,60 @@ internal static class ArenaSuite
         try { ArenaDeckCatalog.Parse(Program.Data("decks-v1.json")); } catch (System.IO.InvalidDataException) { bad.Add("ranked"); }
         try { ArenaDeckCatalog.Parse(Program.Data("casual-decks-v1.json")); } catch (System.IO.InvalidDataException) { bad.Add("casual"); }
         Program.Require(bad.Count == 2, "a ranked or Casual library is refused as an Arena catalog");
+    }
+
+    private static void CuratedDrafts(ArenaDeckCatalog arena, IDictionary<string, object> arenaData)
+    {
+        string path = Path.Combine(AppContext.BaseDirectory, "data", "arena", "legendary-groups-v1.json");
+        var groupData = NpcWorldJson.Object(NpcWorldJson.Parse(File.ReadAllText(path)));
+        var groups = NpcWorldJson.List(groupData, "groups").Cast<object>().Select(NpcWorldJson.Object)
+            .ToDictionary(row => NpcWorldJson.Text(row, "legendary"), StringComparer.Ordinal);
+        var drafts = NpcWorldJson.List(arenaData, "decks").Cast<object>().Select(NpcWorldJson.Object)
+            .ToDictionary(row => NpcWorldJson.Text(row, "id"), StringComparer.Ordinal);
+        var classCounts = arena.Decks.GroupBy(deck => deck.Class).OrderBy(g => g.Key.ToString(), StringComparer.Ordinal).ToArray();
+        Program.Require(classCounts.Length == 11 && classCounts.All(g => g.Count() >= 15 && g.Count() <= 22),
+            "all eleven Arena classes are well represented");
+        var usedGroups = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var deck in arena.Decks)
+        {
+            var draft = drafts[deck.Id];
+            string legendary = NpcWorldJson.Text(draft, "legendaryGroup");
+            Program.Require(NpcWorldJson.Integer(draft, "rulesVersion") == 3 && groups.ContainsKey(legendary), "v3 curated group " + deck.Id);
+            var group = groups[legendary];
+            string hero = NpcWorldJson.Text(group, "hero", false);
+            var supports = NpcWorldJson.Strings(group, "cards", true);
+            var traits = NpcWorldJson.Object(group["synergy"]);
+            var archetype = NpcDeckLibrary.ParseEnum<DeckArchetype>(NpcWorldJson.Text(traits, "curve"));
+            var cards = new HashSet<string>(deck.Cards.Select(card => card.Id), StringComparer.Ordinal);
+            Program.Require((hero == null || hero == deck.Hero) && cards.Contains(legendary) && supports.Count == 3 && supports.All(cards.Contains)
+                && deck.Tags.Archetype == archetype, "deck contains its chosen, class-legal group and uses its archetype " + deck.Id);
+            double synergy = NpcWorldJson.Number(draft, "synergy");
+            Program.Require(synergy >= 0 && synergy <= 2.4, "valid synergy score " + deck.Id);
+            usedGroups.Add(legendary);
+        }
+        var top = arena.Buckets.Last();
+        int topGroups = top.Select(d => NpcWorldJson.Text(drafts[d.Id], "legendaryGroup")).Distinct().Count();
+        int twoLargest = top.GroupBy(d => d.Class).Select(g => g.Count()).OrderByDescending(n => n).Take(2).Sum();
+        Program.Require(topGroups >= 28 && twoLargest <= 16, "top Arena variety: " + topGroups + " groups, top two classes " + twoLargest);
+        Program.Require(usedGroups.Count >= 100, "broad legendary group coverage: " + usedGroups.Count);
+        var skillGroups = drafts.Values.GroupBy(row => NpcWorldJson.Number(row, "skill")).OrderBy(g => g.Key).ToArray();
+        Program.Require(skillGroups.Length == 5 && skillGroups.All(g => g.Count() == 40), "five equal drafter skill samples");
+        double MeanSynergy(IEnumerable<IDictionary<string, object>> rows) => rows.Average(row => NpcWorldJson.Number(row, "synergy"));
+        double MeanQuality(IEnumerable<IDictionary<string, object>> rows) => rows.Average(row => NpcWorldJson.Number(row, "quality"));
+        double BucketSynergy(int bucket) => MeanSynergy(arena.Buckets[bucket].Select(deck => drafts[deck.Id]));
+        for (int i = 1; i < skillGroups.Length; i++)
+            Program.Require(MeanQuality(skillGroups[i]) > MeanQuality(skillGroups[i - 1])
+                && MeanSynergy(skillGroups[i]) > MeanSynergy(skillGroups[i - 1]), "quality and synergy rise at skill " + skillGroups[i].Key);
+        Program.Require(MeanSynergy(skillGroups[4]) > MeanSynergy(skillGroups[0]) + 0.15,
+            "top-skill drafters make more synergistic regular picks");
+        Program.Require(BucketSynergy(4) > BucketSynergy(0) + 0.15, "top quality bucket has more synergistic decks");
+        string Number(double value) => value.ToString("0.0000", CultureInfo.InvariantCulture);
+        Console.WriteLine("Arena classes: " + string.Join(", ", classCounts.Select(g => g.Key + "=" + g.Count()))
+            + ". Distinct groups: " + usedGroups.Count + ", top 40: " + topGroups + ", two largest top-40 classes: " + twoLargest);
+        Console.WriteLine("Arena bucket quality (low to high): " + string.Join(", ", arena.Buckets.Select(bucket =>
+            Number(bucket.Min(deck => arena.Quality[deck.Id])) + "-" + Number(bucket.Max(deck => arena.Quality[deck.Id])))));
+        Console.WriteLine("Arena quality/synergy by skill: " + string.Join(", ", skillGroups.Select(g =>
+            g.Key.ToString(CultureInfo.InvariantCulture) + "=" + Number(MeanQuality(g)) + "/" + Number(MeanSynergy(g)))));
     }
 
     // The merged library adds only non-admitted decks: generation, deck pools, skills, inference and both queues see the same world.
@@ -160,6 +424,10 @@ internal static class ArenaSuite
         Program.Require(hot.Select((w, i) => new { w, i }).OrderByDescending(x => x.w).First().i == 4 && cold.Select((w, i) => new { w, i }).OrderByDescending(x => x.w).First().i == 1,
             "wins favour the top bucket, losses the lower one");
         Program.Require(hot[4] / hot.Sum() > even[4] / even.Sum() && cold[0] / cold.Sum() > even[0] / even.Sum(), "weights move with the record");
+        var oneSwap = matchmaker.BucketWeights(0, 1, redraftOnLoss: true);
+        var twoSwaps = matchmaker.BucketWeights(0, 2, redraftOnLoss: true);
+        Program.Require(oneSwap[4] / oneSwap.Sum() > even[4] / even.Sum() && twoSwaps[4] / twoSwaps.Sum() > oneSwap[4] / oneSwap.Sum(),
+            "Underground rivals improve their decks after each redraft");
         double MeanBucket(int wins, int losses)
         {
             double sum = 0; int n = 600;
@@ -221,10 +489,13 @@ internal static class ArenaSuite
                 if ((run + m) % 3 == 0) losses = Math.Min(2, losses + 1); else wins = Math.Min(11, wins + 1);
             }
         }
-        // No rigging: the choice reads only the run's seed, index, record and earlier opponents. (The request has no deck, hand or
+        // No rigging: the choice reads only the run's seed, index, record, rating and earlier opponents. (The request has no deck, hand or
         // collection field to read; the result of the match being chosen never exists yet.)
         var props = typeof(ArenaRequest).GetProperties().Select(p => p.Name).OrderBy(n => n).ToArray();
-        Program.Require(string.Join(",", props) == "Difficulty,Losses,MatchIndex,RunSeed,UsedDeckIds,UsedNpcIds,Wins", "Arena request carries no player deck state");
+        Program.Require(string.Join(",", props) == "Difficulty,Losses,MatchIndex,PlayerRating,RedraftOnLoss,RunSeed,UsedDeckIds,UsedNpcIds,Wins", "Arena request carries no player deck state");
+        double MeanOpponent(double rating) => Enumerable.Range(0, 100).Average(i =>
+            matchmaker.Choose(new ArenaRequest(83000 + i, 0, 0, 0, null, null, playerRating: rating)).Npc.HomeRating);
+        Program.Require(MeanOpponent(1600) > MeanOpponent(1000) + 200, "Regular rating shifts the opening field at equal records");
         // NPC skill is today's default scale: the NPC's own tier, no Arena difficulty levels.
         var picked = matchmaker.Choose(request);
         var expectedSkill = picked.Npc.SkillId != null ? world.Catalogs.Skills.Find(picked.Npc.SkillId) : NpcPopulationRules.SkillFor(world.Catalogs.Skills, picked.Npc.HomeRating);

@@ -12,6 +12,7 @@
 // GNU Affero General Public License for more details.
 #endregion
 using System.Collections.Generic;
+using System.Linq;
 using SabberStoneCore.Actions;
 using SabberStoneCore.Auras;
 using SabberStoneCore.Enchants;
@@ -105,7 +106,7 @@ namespace SabberStoneCore.CardSets
 			{
 				PowerTask = ComplexTask.Create(
 					new RitualTask(),
-					new ConditionTask(EntityType.SOURCE, SelfCondition.IsCthunGameTag(GameTag.ATK, 10, RelaSign.GEQ)),
+					new ConditionTask(EntityType.SOURCE, LegacyPoweredUpRules.CthunAttackTen),
 					new FlagTask(true, new AddEnchantmentTask("OG_188e", EntityType.SOURCE)))
 			}));
 
@@ -153,6 +154,7 @@ namespace SabberStoneCore.CardSets
 				Trigger = new Trigger(TriggerType.AFTER_SUMMON)
 				{
 					TriggerSource = TriggerSource.MINIONS_EXCEPT_SELF,
+					Condition = SelfCondition.IsRace(Race.BEAST),
 					SingleTask = new AddEnchantmentTask("OG_313e", EntityType.TARGET)
 				}
 			}));
@@ -732,6 +734,7 @@ namespace SabberStoneCore.CardSets
 			{
 				Trigger = new Trigger(TriggerType.SUMMON)
 				{
+					TriggerSource = TriggerSource.FRIENDLY,
 					Condition = SelfCondition.IsHealth(1, RelaSign.EQ),
 					SingleTask = ComplexTask.DivineShield(EntityType.TARGET)
 				}
@@ -784,15 +787,14 @@ namespace SabberStoneCore.CardSets
 			// [OG_311] A Light in the Darkness - COST:2
 			// - Set: og, Rarity: common
 			// --------------------------------------------------------
-			// Text: <b>Discover</b> a minion.
-			//       Give it +1/+1.
+			// Text: <b>Discover</b> a Paladin minion. Give it +2/+2.
 			// --------------------------------------------------------
 			// RefTag:
 			// - DISCOVER = 1
 			// --------------------------------------------------------
 			cards.Add("OG_311", new CardDef(new Power
 			{
-				PowerTask = new DiscoverTask(DiscoverType.MINION,
+				PowerTask = new DiscoverTask(CardType.MINION, CardClass.PALADIN,
 					afterDiscoverTask: new AddEnchantmentTask("OG_311e", EntityType.TARGET))
 			}));
 
@@ -856,7 +858,7 @@ namespace SabberStoneCore.CardSets
 			{
 				PowerTask = ComplexTask.Create(
 					new RitualTask(),
-					new ConditionTask(EntityType.SOURCE, SelfCondition.IsCthunGameTag(GameTag.ATK, 10, RelaSign.GEQ)),
+					new ConditionTask(EntityType.SOURCE, LegacyPoweredUpRules.CthunAttackTen),
 					new FlagTask(true, new HealTask(10, EntityType.HERO)))
 			}));
 
@@ -1547,14 +1549,16 @@ namespace SabberStoneCore.CardSets
 			// [OG_116] Spreading Madness - COST:3
 			// - Set: og, Rarity: rare
 			// --------------------------------------------------------
-			// Text: Deal $9 damage randomly split among ALL characters. @spelldmg
+			// Text: Deal $13 damage randomly split among ALL characters. @spelldmg
 			// --------------------------------------------------------
 			// GameTag:
 			// - ImmuneToSpellpower = 1
 			// --------------------------------------------------------
 			cards.Add("OG_116", new CardDef(new Power
 			{
-				PowerTask = new EnqueueTask(9, ComplexTask.DamageRandomTargets(1, EntityType.ALL, 1), true)
+				PowerTask = new CustomTask((g, c, s, t, stack) => SplitHits.Inline(g, c, s,
+					SpellDamageRules.Amount((IPlayable)s, 13),
+					ComplexTask.DamageRandomTargets(1, EntityType.ALL, 1), deathProcessing: false))
 			}));
 
 			// ---------------------------------------- SPELL - WARLOCK
@@ -1675,7 +1679,7 @@ namespace SabberStoneCore.CardSets
 			{
 				PowerTask = ComplexTask.Create(
 					new RitualTask(),
-					new ConditionTask(EntityType.SOURCE, SelfCondition.IsCthunGameTag(GameTag.ATK, 10, RelaSign.GEQ)),
+					new ConditionTask(EntityType.SOURCE, LegacyPoweredUpRules.CthunAttackTen),
 					new FlagTask(true, new ArmorTask(10)))
 			}));
 
@@ -1705,7 +1709,8 @@ namespace SabberStoneCore.CardSets
 			cards.Add("OG_315", new CardDef(new Power
 			{
 				PowerTask = ComplexTask.Create(
-					new ConditionTask(EntityType.SOURCE, SelfCondition.IsControllingRace(Race.PIRATE)),
+					new ConditionTask(EntityType.SOURCE,
+						new SelfCondition(p => p.Controller.BoardZone.Interactable.Any(m => m != p && m.Card.IsRace(Race.PIRATE)))),
 					new FlagTask(true, new AddEnchantmentTask("OG_315e", EntityType.WEAPON)))
 			}));
 
@@ -1896,15 +1901,12 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("OG_123", new CardDef(new Power
 			{
-				// TODO Test: Shifter Zerus_OG_123
 				Trigger = new Trigger(TriggerType.TURN_START)
 				{
 					TriggerActivation = TriggerActivation.HAND,
 					SingleTask = ComplexTask.Create(
 						new ConditionTask(EntityType.SOURCE, SelfCondition.IsInZone(Zone.HAND)),
-						new FlagTask(true, ComplexTask.Create(
-							new ChangeEntityTask(EntityType.SOURCE, CardType.MINION, removeEnchantments: true),
-							new AddEnchantmentTask("OG_123e", EntityType.SOURCE))))
+						new FlagTask(true, new CustomTask((game, controller, source, target, stack) => TransformShifterZerus(game, controller, source, target, fromEnchantment: false))))
 				}
 			}));
 
@@ -1927,7 +1929,7 @@ namespace SabberStoneCore.CardSets
 			{
 				PowerTask = ComplexTask.Create(
 					new RitualTask(),
-					new ConditionTask(EntityType.SOURCE, SelfCondition.IsCthunGameTag(GameTag.ATK, 10, RelaSign.GEQ)),
+					new ConditionTask(EntityType.SOURCE, LegacyPoweredUpRules.CthunAttackTen),
 					new FlagTask(true, new SummonTask("OG_131", SummonSide.RIGHT)))
 			}));
 
@@ -1946,11 +1948,8 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("OG_133", new CardDef(new Power
 			{
-				PowerTask = ComplexTask.Create(
-					new IncludeTask(EntityType.GRAVEYARD),
-					new FilterStackTask(SelfCondition.IsDeathrattleMinion, SelfCondition.IsTagValue(GameTag.TO_BE_DESTROYED, 1)),
-					new SummonCopyTask(EntityType.STACK, true))
-			}));
+				PowerTask = ComplexTask.SummonFriendlyDeathrattles()
+			}) { Configure = card => card.ConsumesHistory = true });
 
 			// --------------------------------------- MINION - NEUTRAL
 			// [OG_134] Yogg-Saron, Hope's End - COST:10 [ATK:7/HP:5]
@@ -1965,15 +1964,23 @@ namespace SabberStoneCore.CardSets
 
 			cards.Add("OG_134", new CardDef(new Power
 			{
-				// TODO [OG_134] Yogg-Saron, Hope's End && Test: Yogg-Saron, Hope's End_OG_134
-				PowerTask = ComplexTask.Create(
-					new GetGameTagControllerTask(GameTag.NUM_SPELLS_PLAYED_THIS_GAME),
-					new EnqueueNumberTask(ComplexTask.Create(
-						new ConditionTask(EntityType.SOURCE,
-							SelfCondition.IsInZone(Zone.PLAY),
-							SelfCondition.IsNotSilenced,
-							SelfCondition.IsCardId("OG_134")),  // TODO: find a better way
-						new FlagTask(true, new CastRandomSpellTask()))))
+				// The caster's card identity is captured once, so the loop stops on transform, silence,
+				// death or bounce while Shudderwock (GIL_820) replaying this Battlecry still casts its
+				// own spells instead of failing a hardcoded OG_134 check (#660).
+				PowerTask = new CustomTask((g, c, source, target, stack) =>
+				{
+					Card casterCard = source.Card;
+					int numSpells = c[GameTag.NUM_SPELLS_PLAYED_THIS_GAME];
+					var castRandomSpell = new CastRandomSpellTask();
+					for (int i = 0; i < numSpells; i++)
+					{
+					if (g.State == State.COMPLETE || source.Controller != c
+						|| source.Zone != c.BoardZone || !source.Card.IsSameCardAs(casterCard)
+						|| source is Minion caster && (caster.IsSilenced || caster.IsDead))
+						break;
+						castRandomSpell.Process(g, c, source, target, stack);
+					}
+				})
 			}));
 
 			// --------------------------------------- MINION - NEUTRAL
@@ -2792,7 +2799,7 @@ namespace SabberStoneCore.CardSets
 			{
 				Aura = new Aura(AuraType.CONTROLLER, new Effect(GameTag.SPELLS_COST_HEALTH, EffectOperator.SET, 1))
 				{
-					RemoveTrigger = (TriggerType.CAST_SPELL, null)
+					RemoveTrigger = (TriggerType.CAST_SPELL, SelfCondition.IsCurrentPlayer)
 				},
 				Trigger = new Trigger(TriggerType.TURN_END)
 				{
@@ -2808,17 +2815,13 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("OG_123e", new CardDef(new Power
 			{
-				Enchant = new Enchant(GameTag.SHIFTING_MINION, EffectOperator.SET, 1)
-				{
-					RemoveWhenPlayed = true,
-				},
+				RetainInHeldForm = true,
+				Enchant = new Enchant(GameTag.SHIFTING_MINION, EffectOperator.SET, 1),
 				Trigger = new Trigger(TriggerType.TURN_START)
 				{
-					SingleTask = ComplexTask.Create(
-						new ChangeEntityTask(EntityType.TARGET, CardType.MINION, removeEnchantments: true),
-						new AddEnchantmentTask("OG_123e", EntityType.TARGET))
+					SingleTask = new CustomTask((game, controller, source, target, stack) => TransformShifterZerus(game, controller, source, target, fromEnchantment: true))
 				}
-			}));
+			}) { Configure = card => { card.CopyHandTrigger = true; card.ExpiresOnHandExit = true; } });
 
 			// ---------------------------------- ENCHANTMENT - NEUTRAL
 			// [OG_138e] Will of the Vizier (*) - COST:0
@@ -3081,7 +3084,7 @@ namespace SabberStoneCore.CardSets
 			// [OG_311e] Beacon of Hope (*) - COST:0
 			// - Set: og,
 			// --------------------------------------------------------
-			// Text: +1/+1.
+			// Text: +2/+2.
 			// --------------------------------------------------------
 			cards.Add("OG_311e", new CardDef(new Power
 			{
@@ -3231,6 +3234,39 @@ namespace SabberStoneCore.CardSets
 			// --------------------------------------------------------
 			cards.Add("OG_319", new CardDef());
 
+		}
+
+		private static void TransformShifterZerus(Game game, Controller controller, IEntity source,
+			IPlayable target, bool fromEnchantment)
+		{
+			if (fromEnchantment)
+			{
+				var recurrence = source as Enchantment;
+				var card = target ?? recurrence?.Target as IPlayable;
+				if (card == null || card.Zone != controller.HandZone)
+					return;
+				var candidates = RandomCardTask.GetCardList(card, CardType.MINION, controller: controller);
+				if (candidates.Count == 0)
+					return;
+				var pick = candidates.Choose(game.Random);
+				game.OnRandomHappened(true);
+				HandProgressRules.TransformHeld(card, pick, recurrence);
+			}
+			else
+			{
+				var card = source as IPlayable;
+				if (card == null || card.Zone != controller.HandZone)
+					return;
+				if (card.AppliedEnchantments?.Any(e => e.Card.Id == "OG_123e") == true)
+					return;
+				var candidates = RandomCardTask.GetCardList(card, CardType.MINION, controller: controller);
+				if (candidates.Count == 0)
+					return;
+				var pick = candidates.Choose(game.Random);
+				game.OnRandomHappened(true);
+				HandProgressRules.EnrollHeldForm(card, "OG_123e");
+				HandProgressRules.TransformHeld(card, pick);
+			}
 		}
 
 		public static void AddAll(Dictionary<string, CardDef> cards)

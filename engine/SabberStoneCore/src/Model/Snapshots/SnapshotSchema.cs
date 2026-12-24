@@ -57,7 +57,22 @@ namespace SabberStoneCore.Model.Snapshots
             .Concat(new[] { typeof(Kettle.PowerHistoryRetainedOverdraw) })
             // The match pool policy enum rides in GameConfig; appended so published definition type IDs stay put.
             .Concat(new[] { typeof(Config.GenerationFormat), typeof(Auras.ExtraHeroPowerUseAura) })
-            .Concat(new[] { typeof(Tasks.SimpleTasks.ImpLosionDamageTask) }).ToArray();
+            .Concat(new[] { typeof(Tasks.SimpleTasks.ImpLosionDamageTask), typeof(Kettle.PowerHistoryCardUpgrade) })
+            // The C'Thun ritual display entry is a history extension too: append it rather than let the
+            // namespace-discovered table renumber every published definition type ID after it.
+            .Concat(new[] { typeof(Kettle.PowerHistoryCthunRitual) })
+            // The deck-reveal task is a SimpleTasks namespace type, so it must ride as an extension: a sorted-table
+            // entry would renumber every published definition type ID after it.
+            .Concat(new[] { typeof(Tasks.SimpleTasks.RevealStackTask) })
+            // The #481 ban-pool helper lives in the discovered Model namespace: append it (and its Groups enum) so
+            // historical definition type IDs keep their numbers and pinned definitions keep decoding.
+            .Concat(new[] { typeof(GenerationBans), typeof(GenerationBans.Groups) })
+            .Concat(new[] { typeof(Kettle.PowerHistoryCardSubSpell) })
+            // SpellburstTrigger is reachable from card definitions via RegisteredDefinitionTypes(): append it so
+            // historical definition type IDs keep their numbers and pinned definitions/goldens stay unchanged.
+            .Concat(new[] { typeof(Actions.SpellburstRules.SpellburstTrigger) })
+            .Concat(new[] { typeof(Actions.RunDeckMutation), typeof(Actions.RunDeckMutationKind) })
+            .Concat(new[] { typeof(HeistProgressFact), typeof(HeistProgressKind) }).ToArray();
         private static readonly string[] Namespaces = {
             "SabberStoneCore.Model", "SabberStoneCore.Model.Entities", "SabberStoneCore.Model.Zones",
             "SabberStoneCore.Config", "SabberStoneCore.Enums", "SabberStoneCore.Enchants",
@@ -67,7 +82,8 @@ namespace SabberStoneCore.Model.Snapshots
         private static readonly ConcurrentDictionary<Type, FieldInfo[]> FieldCache = new ConcurrentDictionary<Type, FieldInfo[]>();
         private static readonly Type[] Types = typeof(Game).Assembly.GetTypes()
             // Installed meta metadata is not game state; preserve historical definition type IDs.
-            .Where(t => t != typeof(OfflinePoolPolicy.Meta) && !Extensions.Contains(t) && Namespaces.Contains(t.Namespace) && !t.IsDefined(typeof(CompilerGeneratedAttribute), false) &&
+            .Where(t => t != typeof(OfflinePoolPolicy.Meta) && t != typeof(CardDefinitionSet)
+                && !Extensions.Contains(t) && Namespaces.Contains(t.Namespace) && !t.IsDefined(typeof(CompilerGeneratedAttribute), false) &&
                 !t.Name.Contains("<") && !typeof(Delegate).IsAssignableFrom(t))
             .Concat(RegisteredDefinitionTypes())
             // Deliberately admitted cost state, outside the namespace-discovered schema.

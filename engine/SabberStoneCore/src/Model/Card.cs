@@ -69,6 +69,7 @@ namespace SabberStoneCore.Model
 		public bool Windfury { get; private set; }
 		public bool LifeSteal { get; private set; }
 		public bool Echo { get; private set; }
+		internal bool NonKeywordEcho => this[GameTag.NON_KEYWORD_ECHO] > 0;
 		public bool Rush { get; internal set; }
 		public bool CantBeTargetedBySpells { get; private set; }
 		public bool CantBeTargetedByHeroPowers => CantBeTargetedBySpells;
@@ -165,7 +166,7 @@ namespace SabberStoneCore.Model
 							TwinSpell = true;
 							break;
 						// Client Elusive (1211) has the same spell/hero-power targeting rule.
-						case (GameTag)1211 when preserveText:
+						case (GameTag)1211 when tag.TagValue != 0:
 						case GameTag.CANT_BE_TARGETED_BY_SPELLS:
 							CantBeTargetedBySpells = true;
 							break;
@@ -178,8 +179,7 @@ namespace SabberStoneCore.Model
 						case GameTag.SECRET:
 							IsSecret = true;
 							break;
-						// 1192 is the Sidequest tag.
-						case (GameTag)1192 when id == "TLC_EVENT_400":
+						case GameTag.SIDEQUEST when tag.TagValue != 0:
 						case GameTag.QUEST:
 							IsQuest = true;
 							break;
@@ -315,6 +315,14 @@ namespace SabberStoneCore.Model
 						needsTarget = true;
 						TargetingAvailabilityPredicate += TargetingPredicates.DragonInHand;
 						break;
+					case PlayReq.REQ_MANA_CRYSTAL:
+						needsTarget = true;
+						TargetingAvailabilityPredicate += TargetingPredicates.MinimumManaCrystals(requirement.Value);
+						break;
+					case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_HAS_OVERLOADED_MANA:
+						needsTarget = true;
+						TargetingAvailabilityPredicate += TargetingPredicates.HasOverloadedMana;
+						break;
 					case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_MINIMUM_FRIENDLY_MINIONS:
 						needsTarget = true;
 						TargetingAvailabilityPredicate += TargetingPredicates.MinimumFriendlyMinions(requirement.Value);
@@ -333,6 +341,9 @@ namespace SabberStoneCore.Model
 						break;
 					case PlayReq.REQ_NUM_MINION_SLOTS:
 						PlayAvailabilityPredicate += TargetingPredicates.ReqNumMinionSlots;
+						break;
+					case PlayReq.REQ_MINIMUM_CORPSES:
+						PlayAvailabilityPredicate += TargetingPredicates.ReqMinimumCorpses(requirement.Value);
 						break;
 					case PlayReq.REQ_MINIMUM_ENEMY_MINIONS:
 						PlayAvailabilityPredicate += TargetingPredicates.ReqMinimumEnemyMinions(requirement.Value);
@@ -356,11 +367,20 @@ namespace SabberStoneCore.Model
 						PlayAvailabilityPredicate +=
 							TargetingPredicates.ReqFriendlyMinionOfRaceDiedThisTurn((Race) requirement.Value);
 						break;
+					case PlayReq.REQ_FRIENDLY_MINIONS_OF_RACE_DIED_THIS_GAME:
+						PlayAvailabilityPredicate +=
+							TargetingPredicates.ReqFriendlyMinionsOfRaceDiedThisGame((Race) requirement.Value);
+						break;
 					case PlayReq.REQ_MUST_PLAY_OTHER_CARD_FIRST:
 						PlayAvailabilityPredicate += (c, card) => false;
 						break;
-					//	REQ_STEADY_SHOT
-					//	REQ_MINION_OR_ENEMY_HERO	//	Steady Shot
+					case PlayReq.REQ_STEADY_SHOT:
+						needsTarget = true;
+						TargetingAvailabilityPredicate += TargetingPredicates.SteadyShotCanTarget;
+						break;
+					case PlayReq.REQ_MINION_OR_ENEMY_HERO:
+						AddTargetingPredicate(TargetingPredicates.ReqMinionOrEnemyHero);
+						break;
 					//	REQ_MINION_SLOT_OR_MANA_CRYSTAL_SLOT	//	Jade Blossom
 					case PlayReq.REQ_SECRET_ZONE_CAP_FOR_NON_SECRET:
 						PlayAvailabilityPredicate += TargetingPredicates.ReqSecretZoneCapForNonSecret;
@@ -411,8 +431,17 @@ namespace SabberStoneCore.Model
         internal void SetPrintedClass(CardClass cardClass)
         { Class = cardClass; Tags[GameTag.CLASS] = (int)cardClass; }
 
+        internal void SetPrintedTaunt()
+        { Taunt = true; Tags[GameTag.TAUNT] = 1; }
+
         internal void SetPrintedCharge(bool charge)
         { Charge = charge; if (charge) Tags[GameTag.CHARGE] = 1; else Tags.Remove(GameTag.CHARGE); }
+
+        internal void SetPrintedSpellPower(int amount)
+        { SpellPower = amount; Tags[GameTag.SPELLPOWER] = amount; }
+
+        internal void SetPrintedCantAttack()
+        { CantAttack = true; Tags[GameTag.CANT_ATTACK] = 1; }
 
         internal void SetPrintedLifesteal(bool lifesteal)
         { LifeSteal = lifesteal; if (lifesteal) Tags[GameTag.LIFESTEAL] = 1; else Tags.Remove(GameTag.LIFESTEAL); }
@@ -451,6 +480,9 @@ namespace SabberStoneCore.Model
 			PlayAvailabilityPredicate = original.PlayAvailabilityPredicate;
 			MustHaveTargetToPlay = original.MustHaveTargetToPlay;
 			TargetingType = original.TargetingType;
+			// A behaviour copy is the same card body (Watfin's mutated offers, reprints): its Dormant definition
+			// travels with it, or a copied Dormant minion would enter play active (#328).
+			Dormant = original.Dormant;
 		}
 
 		internal void SetPlayRequirements(Dictionary<PlayReq, int> playReqs)
@@ -525,6 +557,14 @@ namespace SabberStoneCore.Model
 					needsTarget = true;
 					TargetingAvailabilityPredicate += TargetingPredicates.DragonInHand;
 					break;
+				case PlayReq.REQ_MANA_CRYSTAL:
+					needsTarget = true;
+					TargetingAvailabilityPredicate += TargetingPredicates.MinimumManaCrystals(requirement.Value);
+					break;
+				case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_HAS_OVERLOADED_MANA:
+					needsTarget = true;
+					TargetingAvailabilityPredicate += TargetingPredicates.HasOverloadedMana;
+					break;
 				case PlayReq.REQ_TARGET_IF_AVAILABLE_AND_MINIMUM_FRIENDLY_MINIONS:
 					needsTarget = true;
 					TargetingAvailabilityPredicate += TargetingPredicates.MinimumFriendlyMinions(requirement.Value);
@@ -543,6 +583,9 @@ namespace SabberStoneCore.Model
 					break;
 				case PlayReq.REQ_NUM_MINION_SLOTS:
 					PlayAvailabilityPredicate += TargetingPredicates.ReqNumMinionSlots;
+					break;
+				case PlayReq.REQ_MINIMUM_CORPSES:
+					PlayAvailabilityPredicate += TargetingPredicates.ReqMinimumCorpses(requirement.Value);
 					break;
 				case PlayReq.REQ_MINIMUM_ENEMY_MINIONS:
 					PlayAvailabilityPredicate += TargetingPredicates.ReqMinimumEnemyMinions(requirement.Value);
@@ -566,11 +609,20 @@ namespace SabberStoneCore.Model
 					PlayAvailabilityPredicate +=
 						TargetingPredicates.ReqFriendlyMinionOfRaceDiedThisTurn((Race) requirement.Value);
 					break;
+				case PlayReq.REQ_FRIENDLY_MINIONS_OF_RACE_DIED_THIS_GAME:
+					PlayAvailabilityPredicate +=
+						TargetingPredicates.ReqFriendlyMinionsOfRaceDiedThisGame((Race) requirement.Value);
+					break;
 				case PlayReq.REQ_MUST_PLAY_OTHER_CARD_FIRST:
 					PlayAvailabilityPredicate += (c, card) => false;
 					break;
-				//	REQ_STEADY_SHOT
-				//	REQ_MINION_OR_ENEMY_HERO	//	Steady Shot
+				case PlayReq.REQ_STEADY_SHOT:
+					needsTarget = true;
+					TargetingAvailabilityPredicate += TargetingPredicates.SteadyShotCanTarget;
+					break;
+				case PlayReq.REQ_MINION_OR_ENEMY_HERO:
+					AddTargetingPredicate(TargetingPredicates.ReqMinionOrEnemyHero);
+					break;
 				//	REQ_MINION_SLOT_OR_MANA_CRYSTAL_SLOT	//	Jade Blossom
 				case PlayReq.REQ_SECRET_ZONE_CAP_FOR_NON_SECRET:
 					PlayAvailabilityPredicate += TargetingPredicates.ReqSecretZoneCapForNonSecret;
@@ -1160,6 +1212,17 @@ namespace SabberStoneCore.Model
 			return clone;
 		}
 
+        internal Card WithBaseStats(int attack, int health, GameTag? extraTag = null, int extraValue = 0)
+        {
+            var result = Clone();
+            result.ATK = attack;
+            result.Health = health;
+            result.Tags[GameTag.ATK] = attack;
+            result.Tags[GameTag.HEALTH] = health;
+            if (extraTag.HasValue) result.Tags[extraTag.Value] = extraValue;
+            return result;
+        }
+
         internal Card WithVisibleBase(Card visible, Dictionary<GameTag, int> tags)
         {
             // Keep the visible definition's recipe metadata; allocation must not reveal how it was generated.
@@ -1199,85 +1262,15 @@ namespace SabberStoneCore.Model
             return result;
         }
 
-		public static Card CreateZombeastCard(in Card firstCard, in Card secondCard, bool modifyTags, bool eventReward = false)
-        {
-            if (eventReward)
-            {
-                var result = Actions.GeneratedDefinitionRules.Creation(firstCard, secondCard);
-                var template = Cards.FromId("ICC_828t");
-                result.Tags[GameTag.CLASS] = template[GameTag.CLASS];
-                result.Tags[GameTag.CARD_SET] = template[GameTag.CARD_SET];
-                result.Tags[GameTag.CARDRACE] = (int)Race.UNDEAD;
-                foreach (var tag in AdditionalRaceTags.Keys) result.Tags.Remove(tag);
-                result.Tags[AdditionalRaceTags.First(x => x.Value == Race.BEAST).Key] = 1;
-                result.Tags[GameTag.OVERRIDECARDNAME] = 46119;
-                var raw = result.Tags.Select(x => new Tag(x.Key, x.Value)).Concat(new[] {
-                    new Tag(GameTag.CARDNAME, "Zombeast"), new Tag(GameTag.CARDTEXT, result.Text) }).ToArray();
-                var beast = new Card("ICC_828t", 46119, raw, new Dictionary<PlayReq,int>(result.PlayRequirements),
-                    result.Entourage, result.RefTags.Select(x => new Tag(x.Key,x.Value)).ToArray(), preserveText:true);
-                beast.Power = result.Power; beast.Implemented = true; beast.ExcludeFromLegacyRandomPools = true;
-                beast.Dormant = result.Dormant; // Unpinned (owner ruling 2026-11-18, #181): Creation carries a Dormant part's definition.
-                beast.UseGeneratedTargeting();
-                return beast;
-            }
-            Card zombeast = firstCard.Clone();
-			zombeast.Dormant = firstCard.Dormant ?? secondCard.Dormant; // Unpinned (owner ruling 2026-11-18, #181): the first part's Dormant by clone, else the second's.
-			zombeast.ATK += secondCard.ATK;
-			zombeast.Health += secondCard.Health;
-			zombeast.Cost += secondCard.Cost;
-			zombeast.Taunt = secondCard.Taunt;
-			zombeast.Poisonous = secondCard.Poisonous;
-			zombeast.Stealth = secondCard.Stealth;
-			zombeast.Windfury = secondCard.Windfury;
-			zombeast.Charge = secondCard.Charge;
-			zombeast.LifeSteal = secondCard.LifeSteal;
-			zombeast.CantBeTargetedBySpells = secondCard.CantBeTargetedBySpells;
-			zombeast.Rush = secondCard.Rush;
-			zombeast.Echo = secondCard.Echo;
-			zombeast.Name = "Zombeast";
-			zombeast.Text = secondCard.Text + "\n" + zombeast.Text;
-
-			zombeast.Tags.Add(GameTag.MODULAR_ENTITY_PART_1, firstCard.AssetId);
-			zombeast.Tags.Add(GameTag.MODULAR_ENTITY_PART_2, secondCard.AssetId);
-
-			if (modifyTags)
-			{
-				zombeast.Tags[GameTag.ATK] += secondCard[GameTag.ATK];
-				zombeast.Tags[GameTag.HEALTH] += secondCard[GameTag.HEALTH];
-				zombeast.Tags[GameTag.COST] += secondCard[GameTag.COST];
-				if (secondCard.Tags.ContainsKey(GameTag.TAUNT))
-					zombeast.Tags[GameTag.TAUNT] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.POISONOUS))
-					zombeast.Tags[GameTag.POISONOUS] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.STEALTH))
-					zombeast.Tags[GameTag.STEALTH] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.WINDFURY))
-					zombeast.Tags[GameTag.WINDFURY] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.CHARGE))
-					zombeast.Tags[GameTag.CHARGE] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.LIFESTEAL))
-					zombeast.Tags[GameTag.LIFESTEAL] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.CANT_BE_TARGETED_BY_HERO_POWERS))
-					zombeast.Tags[GameTag.CANT_BE_TARGETED_BY_HERO_POWERS] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.CANT_BE_TARGETED_BY_SPELLS))
-					zombeast.Tags[GameTag.CANT_BE_TARGETED_BY_SPELLS] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.RUSH))
-					zombeast.Tags[GameTag.RUSH] = 1;
-				if (secondCard.Tags.ContainsKey(GameTag.ECHO))
-					zombeast.Tags[GameTag.ECHO] = 1;
-
-				// OVERRIDECARDNAME: 46119
-				// OVERRIDECARDTEXTBUILDER: 14
-				// RARITY: INVALID;
-			}
-
-			return zombeast;
-		}
+		public static Card CreateZombeastCard(Card firstCard, Card secondCard, bool eventReward = false)
+			=> Actions.GeneratedDefinitionRules.Zombeast(firstCard, secondCard, eventReward);
 
 		public static Card CreateKazakusPotion(in Card firstCard, in Card secondCard, in Card thirdCard, bool modifyTags)
 		{
 			// TODO: Use placeholders
 			Card potion = firstCard.Clone();
+			potion.PlayRequirements = new Dictionary<PlayReq, int>(firstCard.PlayRequirements);
+			potion.ConsumesHistory = firstCard.ConsumesHistory || secondCard.ConsumesHistory || thirdCard.ConsumesHistory;
 
 			potion.Text = secondCard.Text + "\n" + thirdCard.Text;
 
@@ -1296,7 +1289,7 @@ namespace SabberStoneCore.Model
 
 		public static Card GetTigerCard(int value, bool modifyTags)
 		{
-			Card instance = Cards.FromId("TRL_309t");
+			Card instance = Cards.FromId("TRL_309t").Clone();
 			instance.ATK = value;
 			instance.Health = value;
 			if (modifyTags)

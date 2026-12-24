@@ -175,18 +175,31 @@ namespace SabberStoneCore.Model.Entities
 
         // Bonus actors reuse Magnetic definitions but must keep their non-Magnetic lifecycle on copies.
         internal static Enchantment CopyAttachment(in Controller controller, in IPlayable creator,
-            in IEntity target, Enchantment original, int num1 = 0, int num2 = 0)
+            in IEntity target, Enchantment original, int num1 = 0, int num2 = 0, bool copyControlLease = false)
         {
-            var copy = GetInstance(controller, creator, target, original.Card, num1, num2, original[Actions.PayloadRules.ReferenceEntity]);
+            Controller owner = Triggers.Trigger.PreservesControllerOnCopy(original.Power.Trigger) ? original.Controller : controller;
+            var copy = GetInstance(owner, creator, target, original.Card, num1, num2,
+                original[Actions.PayloadRules.ReferenceEntity], original[GameTag.ENCHANTMENT_INVISIBLE] != 0);
+            if (original[Actions.PayloadRules.Link] != 0)
+                copy[Actions.PayloadRules.Link] = original[Actions.PayloadRules.Link];
             if (original[Actions.BonusEffects.State] != 0)
                 copy[Actions.BonusEffects.State] = original[Actions.BonusEffects.State];
+            // A copied Herald capture (Ascendance, Slime 'em!) keeps the tier its resummon must restore (#192).
+            if (original[Actions.HeraldRules.CapturedFactor] != 0)
+                copy[Actions.HeraldRules.CapturedFactor] = original[Actions.HeraldRules.CapturedFactor];
             Actions.PlayLockRules.CopyState(original, copy);
+            if (copyControlLease) Actions.TemporaryRules.CopyControlLease(original, copy);
             // Attached aura contributions are not part of copied native stats; their expiry belongs to the new actor.
             if (copy.Power.Aura is Aura { Type: AuraType.ATTACHED } &&
                 !(target is IPlayable stored && Actions.PayloadRules.IsStored(stored)))
             {
                 copy.Power.Aura.Activate(copy);
                 copy.Power.Trigger?.Activate(copy);
+            }
+            else if (original.ActivatedTrigger != null && Triggers.Trigger.PreservesControllerOnCopy(copy.Power.Trigger)
+                && !(target is IPlayable stored2 && Actions.PayloadRules.IsStored(stored2)))
+            {
+                copy.Power.Trigger.Activate(copy);
             }
             return copy;
         }
@@ -200,10 +213,18 @@ namespace SabberStoneCore.Model.Entities
 		/// <param name="card">The card from which the enchantment must be derived.</param>
 		/// <returns>The resulting enchantment entity.</returns>
 		public static Enchantment GetInstance(in Controller controller, in IPlayable creator, in IEntity target, in Card card, int num1 = 0, int num2 = 0, int reference = 0)
+            => GetInstance(controller, creator, target, card, num1, num2, reference, invisible: false);
+
+        private static Enchantment GetInstance(in Controller controller, in IPlayable creator, in IEntity target,
+            in Card card, int num1, int num2, int reference, bool invisible)
 		{
 			int id = controller.Game.NextId;
 
 			var tags = new EntityData(4);
+            // Raptor grants a keyword with no dedicated enchantment definition. Keep the
+            // reusable keyword actor for copies and hide its unrelated Sparkbot tooltip.
+            invisible |= Actions.BonusEffects.HideGrant(card, creator);
+            if (invisible) tags[GameTag.ENCHANTMENT_INVISIBLE] = 1;
 
             bool follow = card.Id == "CAP_002e" || card.Id == "CAP_101e" || card.Id == "CAP_402e" || card.Id == "CAP_802e1";
             if (follow) Actions.CardStateBoundary.EnrollAttachments(target);
@@ -310,6 +331,7 @@ namespace SabberStoneCore.Model.Entities
                         gameTags[GameTag.TAG_SCRIPT_DATA_NUM_1] = num1;
                         if (num2 > 0) gameTags[GameTag.TAG_SCRIPT_DATA_NUM_2] = num2;
                     }
+					if (invisible) gameTags[GameTag.ENCHANTMENT_INVISIBLE] = 1;
 					if (reference != 0) gameTags[Actions.PayloadRules.ReferenceEntity] = reference;
 					if (card[GameTag.TAG_ONE_TURN_EFFECT] == 1)
 						gameTags.Add(GameTag.TAG_ONE_TURN_EFFECT, 1);
@@ -378,7 +400,8 @@ namespace SabberStoneCore.Model.Entities
             if (!redacted) return;
             _capturedCard = null;
             foreach (var tag in _tags.Keys.Where(t => Actions.RepeatRules.IsInternalTag(t) || Actions.DormantRules.IsPrivateTag(t) || Actions.TemporaryRules.IsPrivateTag(t)
-                || Actions.ShatterRules.IsInternalTag(t) || Actions.HandProgressRules.IsInternalTag(t) || Actions.PlayLockRules.IsPrivateTag(t)).ToArray()) _tags.Remove(tag);
+                || Actions.ShatterRules.IsInternalTag(t) || Actions.HandProgressRules.IsInternalTag(t) || Actions.PlayLockRules.IsPrivateTag(t)
+                || Actions.HeraldRules.IsInternalTag(t)).ToArray()) _tags.Remove(tag);
         }
 
 		public Enchantment Clone(in Controller controller)
@@ -441,7 +464,8 @@ namespace SabberStoneCore.Model.Entities
 			{
                 // Granted Deathrattles use the enchantment's timestamp, not the recipient's.
                 Game.TaskQueue.Enqueue(Power.DeathrattleTask, Target.Controller, Target, this,
-                    deathId: Target.Id, deathOrder: OrderOfPlay, triggerKeyword: (int)GameTag.DEATHRATTLE);
+                    deathId: Target.Id, orderDeathByPlay: Card.Id == "ICC_314t1e", deathOrder: OrderOfPlay,
+                    triggerKeyword: (int)GameTag.DEATHRATTLE);
 			}
 
 			OngoingEffect?.Remove();

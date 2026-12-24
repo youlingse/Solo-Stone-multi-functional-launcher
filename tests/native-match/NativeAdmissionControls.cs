@@ -75,6 +75,11 @@ internal static partial class Program
             int owner = npc ? 2 : 1;
             var heroPrefix = new[] { Full(100, "CATA_190h", 3, 3, owner), Full(101, "HERO_07", 3, 1, owner),
                 Full(102, "CS2_056", 10, 1, owner), Start(100, BlockType.PLAY), Tag(100, GameTag.ZONE, 1) };
+            var swap = new PowerHistoryData { ResetGame = new() { CreateGame = new() {
+                GameEntity = new() { Id = 1, Tags = new() }, Players = new() {
+                    new() { Id = 2, Entity = new() { Id = 3, Tags = new() }, GameAccountId = new() { Lo = 1 } } } } } };
+            Assert("seat two reset changes predicted controller " + owner,
+                new[] { swap }.Concat(heroPrefix).Concat(new[] { Full(104, "TLC_513t", 3, 1, owner), end }), "R7", npc ? 1 : 0);
             Assert("old hero alone is prediction-exempt " + owner,
                 heroPrefix.Concat(new[] { Tag(101, GameTag.ZONE, 6), end }), "R7", 0);
             Assert("a newly created hero is not the old hero " + owner,
@@ -86,6 +91,12 @@ internal static partial class Program
             Assert("child processes retirement then replacement " + owner,
                 heroPrefix.Concat(new[] { Tag(101, GameTag.ZONE, 6), Start(1, BlockType.TRIGGER),
                     Tag(102, GameTag.ZONE, 6), Full(103, "CATA_190p", 10, 1, owner), end, end }), "R7", 0);
+            var weaponPrefix = new[] { Full(105, "CS2_080", 7, 3, owner), Full(106, "CS2_082", 7, 1, owner),
+                Start(105, BlockType.PLAY), Tag(105, GameTag.ZONE, 1) };
+            Assert("old weapon needs a processed move " + owner, weaponPrefix.Concat(new[] { Tag(106, GameTag.ZONE, 4), end }),
+                "R7", npc ? 0 : 1);
+            Assert("child retires the old weapon " + owner,
+                weaponPrefix.Concat(new[] { Start(1, BlockType.TRIGGER), Tag(106, GameTag.ZONE, 4), end, end }), "R7", 0);
             // Reveal in place (the paired list skips the actor refresh), sub-spell lists, packet continuations and SECRET destinations.
             var entities = new[] { Full(50, "played", 4, 3, owner), Full(51, "hand", 4, 3, owner), Full(52, "board", 4, 1, owner),
                 Full(53, "secret", 5, 7, owner, 1), Full(54, "deck", 4, 2, owner), Full(55, "enchant", 6, 1, owner) };

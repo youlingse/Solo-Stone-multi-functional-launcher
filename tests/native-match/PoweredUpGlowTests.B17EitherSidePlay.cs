@@ -21,10 +21,26 @@ internal static partial class PoweredUpGlowTests
         Check(Cards.FromId("TLC_522").Combo && !PoweredUp.HasCondition(Cards.FromId("TLC_522")), "Opu uses ordinary native Combo glow");
         foreach (bool active in new[] { false, true })
         {
-            var f=new Fixture(); var card=f.Draw("TLC_522"); f.Player.IsComboActive=active;
-            f.Process(PlayCardTask.Any(f.Player,card,zonePosition:0));
-            Check(f.Player.HandZone.Count==(active?2:1), "native Opu outcome follows Combo state");
+            var f = new Fixture();
+            var card = (Minion)f.Draw("TLC_522");
+            f.Player.IsComboActive = active;
+            f.Process(PlayCardTask.Any(f.Player, card, zonePosition: 0));
+            int casts = active ? 2 : 1;
+            Check(f.Player.HandZone.Count == casts, "native Opu outcome follows Combo state");
+            CheckOpuFans(f, casts);
+            card.ToBeDestroyed = true;
+            f.Game.DeathProcessingAndAuraUpdate();
+            f.Flush();
+            CheckOpuFans(f, casts + 1);
         }
+    }
+
+    private static void CheckOpuFans(Fixture f, int expected)
+    {
+        var fans = f.Player.GraveyardZone.Where(c => c.Card.Type == CardType.SPELL).ToArray();
+        Check(fans.Length == expected && fans.All(fan => fan.Card.Id == "CORE_EX1_129" && fan.Cost == 2
+            && f.Entries.Select(e => e.HasFullEntity ? e.FullEntity : e.ShowEntity).Any(e => e?.Entity == fan.Id
+                && e.Name == "CORE_EX1_129")), "Opu reveals a two-mana Fan for each cast");
     }
 
     [GroupProof("b17-either-side-play-native", ProofKind.Native)]
@@ -34,13 +50,13 @@ internal static partial class PoweredUpGlowTests
         B17HiddenCards();
         var f = new Fixture(); var p = f.Player; var card = f.Draw("JAIL_461");
         var options = PowerOptionsBuilder.AllOptions(f.Game, p.Options());
-        var index = options.PowerOptionList.FindIndex(o => o.MainOption?.EntityId == card.Id);
-        var option = options.PowerOptionList[index];
-        Check(option.SubOptions.Count == 2, "side suboptions advertised");
-        Check(option.SubOptions.Select(o => f.Game.IdEntityDic[o.EntityId].Card.Id)
-            .SequenceEqual(new[] { "JAIL_461a", "JAIL_461b" }), "exported side identities ordered friendly/enemy");
+        var index = options.PowerOptionList.FindIndex(o => o.MainOption?.EntityId == card.Id
+            && o.MainOption.PowerKeyword == EitherSideRules.OpposingPowerKeyword);
+        Check(index >= 0 && options.PowerOptionList[index].SubOptions.Count == 0, "opposing board top-level option");
+        Check(card.ChooseOnePlayables.Select(o => o.Card.Id).SequenceEqual(new[] { "JAIL_461a", "JAIL_461b" }),
+            "engine side identities ordered friendly/enemy");
         var resolve = typeof(NativeMatch).GetMethod("ResolveTask", BindingFlags.Instance | BindingFlags.NonPublic);
-        var task = (PlayCardTask)resolve.Invoke(f.Match, new object[] { options,index,0,1,1 });
+        var task = (PlayCardTask)resolve.Invoke(f.Match, new object[] { options,index,0,-1,1 });
         Check(task.ChooseOne == 2 && task.ZonePosition == 0, "native side and one-based position decoded once");
         f.Process(task);
         Check(card.Controller == p.Opponent && card.Zone == p.Opponent.BoardZone, "destination control projected");

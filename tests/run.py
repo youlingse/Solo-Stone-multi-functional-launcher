@@ -31,14 +31,18 @@ Exit code: 0 every suite passed (or was a skip that is allowed), 1 at least one 
 skipped, 2 the tool could not start (no SDK, unknown suite, bad --client folder, ...).
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from xml.sax.saxutils import escape as xml_escape
 
 sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parent.parent
@@ -93,12 +97,17 @@ class Suite:
             return 'its tests use unix paths and tools, so they do not run on Windows'
         if self.kind == 'mono' and os.name != 'nt' and not shutil.which('mono'):
             return 'needs mono on PATH (the client runs on Mono, and this suite patches under it)'
+        if self.name in ('classic-cards-client', 'classic-profile-client', 'classic-legacy-client') and not Path(os.environ.get('SOLOSTONE_CLASSIC_MATCH_CACHE', '')).is_file():
+            return 'set SOLOSTONE_CLASSIC_MATCH_CACHE to the local Classic catalog (docs/TESTING.md)'
         if self.needs_client:
             missing = [name for name in CLIENT_FILES if not (GAME_REFERENCES / name).is_file()]
             if missing:
                 return ('needs your own Hearthstone client: references/game lacks ' + ', '.join(missing[:3])
                         + (' and %d more' % (len(missing) - 3) if len(missing) > 3 else '') + ' (run with --client DIR)')
-        absent = [path for path in self.needs_local if not (ROOT / path).exists()]
+        paths = self.needs_local
+        if self.name in ('native-match', 'transport-invariants'):
+            paths = [client_input(path) if path in (CARDDB, FX_CENSUS) else path for path in paths]
+        absent = [path for path in paths if not (ROOT / path).exists()]
         if absent:
             return 'needs data built locally from your client, not found: ' + ', '.join(absent)
         return None
@@ -111,6 +120,8 @@ class Suite:
 GOLDENS = ('classic-source', 'modern', 'core-reprints', 'core-2026', 'offline-standard-pools-v1')
 
 SUITES = [
+    Suite('classic-cards', 'dotnet', 'Classic catalog admission and pool isolation with synthetic definitions',
+          'tests/classic-cards/ClassicCards.csproj', args=['--synthetic']),
     Suite('cards', 'dotnet', 'card catalog and pool counts, rarity rules, and card scenarios on the engine (damage, auras, deathrattles, secrets)', 'tests/cards/CardsTests.csproj'),
     Suite('fair-packs', 'dotnet', 'pack opening: fair rolls, pity rules and the frozen pack results', 'tests/fair-packs/FairPackTests.csproj'),
     Suite('ladder-rules', 'dotnet', 'ranked ladder rules (stars, floors, rewards) and a simulated climb through a synthetic opponent world',
@@ -133,6 +144,10 @@ SUITES = [
     Suite('tier-presentation', 'dotnet', 'the rank tier reward screen steps (with stand-in game classes)', 'tests/tier-presentation/TierPresentationTests.csproj'),
     Suite('fire-fx-scene', 'dotnet', 'the fire effect scene helper', 'tests/fire-fx-scene/FireFxSceneTests.csproj'),
     Suite('dormant', 'dotnet', 'engine rules for Dormant cards', 'tests/dormant/DormantProofTests.csproj', needs_engine=True),
+    Suite('adventure', 'dotnet', 'Dalaran Heist and Tombs of Terror chapters, loadouts, rewards, taverns, save/resume, checkpoints and the Sanctum relay',
+          'tests/adventure/AdventureTests.csproj'),
+    Suite('adventure-cards', 'dotnet', 'Dalaran Heist and shared adventure card behavior',
+          'tests/completion/CompletionTests.csproj', needs_engine=True),
     Suite('kindred', 'dotnet', 'engine rules for Kindred cards', 'tests/kindred/KindredProofTests.csproj', needs_engine=True),
     Suite('reborn', 'dotnet', 'engine rules for Reborn cards', 'tests/reborn/RebornProofTests.csproj', needs_engine=True),
     Suite('engine-proof', 'dotnet', 'card-by-card engine proofs: effects, resolution, snapshots and definitions, and the engine rule proofs '
@@ -147,8 +162,11 @@ SUITES = [
           folder='tests/goldens-rerecord', needs_hssim=True),
     Suite('fuzz', 'hssim', '200 random games: no crash, same result twice, no broken invariant',
           commands=[['fuzz', '--games', '200', '--seed', '1']]),
+    Suite('launcher-macos', 'dotnet', 'macOS launcher layouts, lifecycle leases and transaction crash recovery',
+          'installer/SoloStone.Launcher.Mac.Tests/SoloStone.Launcher.Mac.Tests.csproj', artifacts='launcher-macos'),
     Suite('launcher', 'dotnet', 'the launcher and installer logic (some checks skip without a Hearthstone client)',
-          'installer/SoloStone.Launcher.Tests/SoloStone.Launcher.Tests.csproj', artifacts='launcher', release_launcher=True),
+          'installer/SoloStone.Launcher.Tests/SoloStone.Launcher.Tests.csproj', artifacts='launcher', needs_engine=True,
+          release_launcher=True, prebuild=['installer/SoloStone.Linux/SoloStone.Linux.csproj']),
     Suite('run-tool', 'python', 'this runner: --client never loses the copy already in references/game', folder='tests/run-tool'),
     Suite('facts-drift', 'python', 'the card drift file (facts/drift/) is well formed and agrees with the card file', folder='tests/facts-drift'),
     Suite('installer-python', 'python', 'the installer build tools (stage and loader checks; not on Windows)', folder='installer',
@@ -169,6 +187,8 @@ SUITES += [
           'tests/recipe-picker/RecipePickerTests.csproj'),
     Suite('progression', 'dotnet', 'profile, rewards, quests, achievements, ranks and settings logic behind the native screens',
           'tests/progression/ProgressionTests.csproj'),
+    Suite('arena', 'dotnet', 'Arena draft pools, legendary groups, runs, rewards and native draft service',
+          'tests/progression/ProgressionTests.csproj', args=['--arena']),
     Suite('progression-extended', 'dotnet', 'the older progression fixtures: migrations, full premium fixtures, Reward V3, Death Knight, hero drafts, test loaners, NPC records',
           'tests/progression/ProgressionTests.csproj', args=['--extended']),
     Suite('progression-standard-batches', 'dotnet', 'the Standard test loaners and batch manifests against the client card export (classes, DBF ids, set admission)',
@@ -192,7 +212,23 @@ SUITES += [
 # repository, except what is built locally from a client (needs_local).
 # Card and shop data exported from your own client with maintainer tools (docs/TESTING.md, "Data built locally"). Never committed.
 CARDDB = 'data/carddb/37.0.0.254477/cards.json.gz'
+FX_CENSUS = 'data/fx/empty-playeffect-37.0.0.254477.tsv'
+
+
+def client_input(path):
+    build = os.getenv('SOLOSTONE_TEST_CLIENT_BUILD') or '37.0.0.254477'
+    if not all(part.isascii() and part.isdecimal() for part in build.split('.')) or len(build.split('.')) != 4:
+        raise ValueError('SOLOSTONE_TEST_CLIENT_BUILD must be a four-part numeric version')
+    return path.replace('37.0.0.254477', build)
+
 SUITES += [
+    Suite('classic-profile-client', 'dotnet', 'Classic decks, save round trips, ladder isolation, milestones and economy',
+          'tests/native-match/NativeMatchTests.csproj', args=['--classic-profile-only'], needs_client=True,
+          needs_local=PLUGIN_REFERENCES),
+    Suite('classic-cards-client', 'dotnet', 'installed Classic inventory, card plays and historical rules',
+          'tests/classic-cards/ClassicCards.csproj', needs_client=True),
+    Suite('classic-legacy-client', 'dotnet', 'shared card proofs against installed Classic printings',
+          'tests/engine-proof/EngineProof.csproj', args=['--classic-legacy-fixtures'], needs_client=True),
     Suite('engine-proof-client', 'dotnet', 'engine proofs that compare the engine with your client (card definitions file, hero powers, '
           'independent pool derivation) and the native transport halves of engine proofs',
           'tests/engine-proof/EngineProof.csproj', props=['-p:ClientTransport=true'], artifacts='engine-proof-client', needs_client=True,
@@ -204,15 +240,19 @@ SUITES += [
           'tests/native-bindings/NativeBindingTests.csproj', needs_client=True, needs_local=PLUGIN_REFERENCES),
     Suite('native-match', 'dotnet', 'the native match: plugin match logic on recorded games, and the recipe editor of the built plugin (the checks that need no client are in native-match-logic)',
           'tests/native-match/NativeMatchTests.csproj', needs_client=True, prebuild=['plugin/OfflineProbe.csproj'],
-          needs_local=PLUGIN_REFERENCES + (CARDDB, 'data/fx/empty-playeffect-37.0.0.254477.tsv')),
+          needs_local=PLUGIN_REFERENCES + (CARDDB, FX_CENSUS)),
     Suite('transport-invariants', 'dotnet', 'engine-to-client transport: invariants over recorded and random games (long)',
           'tests/transport-invariants/TransportInvariants.csproj', args=['--strict'], needs_client=True, needs_local=(CARDDB,)),
 ]
 BY_NAME = {suite.name: suite for suite in SUITES}
 
 
+_SAY_LOCK = threading.Lock()
+
+
 def say(text=''):
-    print(text, flush=True)
+    with _SAY_LOCK:
+        print(text, flush=True)
 
 
 def find_dotnet(given):
@@ -245,12 +285,15 @@ def collect_client(given):
     # only a link to the client is fine: replacing the link loses nothing.
     if managed.resolve() == GAME_REFERENCES.resolve():
         raise Usage(f'--client {given} is references/game itself: its libraries are already in place, run without --client')
-    for name in CLIENT_FILES:
+    files = list(CLIENT_FILES)
+    if (managed / 'Blizzard.T5.Game.dll').is_file():
+        files.append('Blizzard.T5.Game.dll')
+    for name in files:
         target = GAME_REFERENCES / name
         if target.exists() and not target.is_symlink() and os.path.samefile(managed / name, target):
             raise Usage(f'--client {given}: {name} there is the same file as the copy in references/game, so there is '
                         'nothing to copy; run without --client')
-    for name in CLIENT_FILES:
+    for name in files:
         target = GAME_REFERENCES / name
         partial = target.with_name(target.name + '.partial')
         partial.unlink(missing_ok=True)
@@ -277,6 +320,8 @@ class Runner:
         self.logs = self.artifacts / 'logs'
         self.logs.mkdir(parents=True, exist_ok=True)
         self.engine_built = None  # None not tried, else True or False
+        self._build_lock = threading.Lock()
+        self._built = {}
         self.env = dict(os.environ, SOLOSTONE_ROOT=str(ROOT), DOTNET_CLI_TELEMETRY_OPTOUT='1', DOTNET_NOLOGO='1', DOTNET_SKIP_FIRST_TIME_EXPERIENCE='1',
                         PYTHONDONTWRITEBYTECODE='1', SOLOSTONE_PYTHON=sys.executable)
 
@@ -306,16 +351,90 @@ class Runner:
             handle.write(f'[{label} exit {result.returncode}]\n'.encode())
         return result.returncode == 0
 
-    def build_project(self, log, project, artifacts, props=()):
+    def _build_key(self, project, artifacts, props=()):
+        return (project, str(Path(artifacts)), tuple(props))
+
+    def _build_project_locked(self, log, project, artifacts, props=()):
+        key = self._build_key(project, artifacts, props)
+        if key in self._built:
+            return self._built[key]
         command = [self.dotnet, 'build', project, '-c', 'Release', '--artifacts-path', artifacts, '-p:EngineSource=true',
                    '-p:NuGetAudit=false', f'-p:SoloStonePython={sys.executable}', '--nologo', '-v', 'quiet', '-m:1', *props]
-        return self.step(log, command, 'build')
+        ok = self.step(log, command, 'build')
+        self._built[key] = ok
+        return ok
+
+    def build_project(self, log, project, artifacts, props=()):
+        with self._build_lock:
+            return self._build_project_locked(log, project, artifacts, props)
+
+    def batch_projects(self, suites):
+        """Unique shared-artifact projects that can be compiled together in one parallel MSBuild pass."""
+        projects = []
+        seen = set()
+
+        def add(project):
+            if project and project not in seen:
+                seen.add(project)
+                projects.append(project)
+
+        for suite in suites:
+            if suite.kind == 'hssim' or suite.needs_hssim or suite.needs_engine:
+                add('sim/HsSim/HsSim.csproj')
+            if suite.kind != 'dotnet':
+                continue
+            if suite.name == 'transport-invariants' and self.strict_transport is not None:
+                continue
+            if suite.artifacts or suite.props or suite.needs_engine or suite.release_launcher:
+                continue
+            for project in suite.prebuild:
+                add(project)
+            add(suite.project)
+        return projects
+
+    def batch_build(self, suites):
+        """Build all eligible shared-artifact projects in one multi-proc MSBuild graph. Falls back per-suite on error."""
+        if not self.build or not self.dotnet:
+            return False, 0, 0.0
+        projects = self.batch_projects(suites)
+        if len(projects) < 2:
+            return False, 0, 0.0
+        shared = self.shared()
+        traversal = self.artifacts / 'batch-build.proj'
+        items = '\n'.join(f'    <ProjectReference Include="{xml_escape(str(ROOT / project))}" />' for project in projects)
+        traversal.write_text(
+            '<Project DefaultTargets="Build">\n'
+            '  <ItemGroup>\n'
+            f'{items}\n'
+            '  </ItemGroup>\n'
+            '  <Target Name="Restore">\n'
+            '    <MSBuild Projects="@(ProjectReference)" Targets="Restore" BuildInParallel="true" />\n'
+            '  </Target>\n'
+            '  <Target Name="Build">\n'
+            '    <MSBuild Projects="@(ProjectReference)" Targets="Build" BuildInParallel="true" />\n'
+            '  </Target>\n'
+            '</Project>\n',
+            encoding='utf-8',
+        )
+        log = self.logs / 'batch-build.log'
+        log.write_bytes(b'')
+        started = time.monotonic()
+        command = [self.dotnet, 'build', str(traversal), '-c', 'Release', '--artifacts-path', shared,
+                   '-p:EngineSource=true', '-p:NuGetAudit=false', f'-p:SoloStonePython={sys.executable}',
+                   '--nologo', '-v', 'quiet', '-m']
+        with self._build_lock:
+            ok = self.step(log, command, 'batch-build')
+            if ok:
+                for project in projects:
+                    self._built[self._build_key(project, shared)] = True
+        return ok, len(projects), time.monotonic() - started
 
     def ensure_hssim(self, log):
         """HsSim builds the engine too; the engine DLL it leaves is the one the Dormant, Kindred and Reborn suites test."""
-        if self.engine_built is None:
-            self.engine_built = (not self.build) or self.build_project(log, 'sim/HsSim/HsSim.csproj', self.shared())
-        return self.engine_built and self.hssim_dll().is_file() and self.engine_dll().is_file()
+        with self._build_lock:
+            if self.engine_built is None:
+                self.engine_built = (not self.build) or self._build_project_locked(log, 'sim/HsSim/HsSim.csproj', self.shared())
+            return self.engine_built and self.hssim_dll().is_file() and self.engine_dll().is_file()
 
     def run(self, suite):
         log = self.logs / (suite.name + '.log')
@@ -419,38 +538,89 @@ class Runner:
         return self.step(log, [sys.executable, '-I', '-B', '-m', 'unittest', 'discover', '-s', suite.folder, '-p', 'test_*.py'], 'run', env)
 
 
+SHARD_WEIGHTS = {
+    'engine-proof': 680,
+    'launcher': 210,
+    'ai-golden': 200,
+    'goldens-rerecord': 155,
+    'npc-world-distribution': 85,
+    'shop': 60,
+    'progression': 45,
+    'fair-packs': 40,
+    'native-match-logic': 36,
+    'fuzz': 34,
+    'npc-world': 28,
+    'goldens': 22,
+    'classic-cards': 19,
+    'ladder-rules': 16,
+    'ladder': 14,
+}
+
+
+def parse_shard(spec):
+    if not re.fullmatch(r'[0-9]{1,9}/[0-9]{1,9}', spec):
+        raise Usage(f'invalid --shard {spec!r}: expected K/N (1-based, e.g. 1/4)')
+    index, total = (int(part) for part in spec.split('/'))
+    if total < 1 or index < 1 or index > total:
+        raise Usage(f'invalid --shard {spec!r}: K must be between 1 and N')
+    return index, total
+
+
+def select_shard(suites, index, total):
+    """Deterministic greedy bin-packing so every suite lands in exactly one shard."""
+    if total > len(suites):
+        raise Usage(f'invalid --shard {index}/{total}: cannot split {len(suites)} suite(s) into {total} shards')
+    loads = [0] * total
+    buckets = [[] for _ in range(total)]
+    ordered = sorted(enumerate(suites), key=lambda item: (-SHARD_WEIGHTS.get(item[1].name, 10), item[0]))
+    for original_index, suite in ordered:
+        bucket = min(range(total), key=lambda i: (loads[i], i))
+        buckets[bucket].append((original_index, suite))
+        loads[bucket] += SHARD_WEIGHTS.get(suite.name, 10)
+    return [suite for _, suite in sorted(buckets[index - 1], key=lambda item: item[0])]
+
+
 def parse(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--list', action='store_true', help='list the suites and exit')
     parser.add_argument('--suite', action='append', default=[], metavar='NAME', help='run only this suite (repeatable)')
+    parser.add_argument('--shard', metavar='K/N', help='run deterministic shard K of N (1-based, e.g. 1/4)')
     parser.add_argument('--no-build', action='store_true', help='skip the builds; needs --artifacts of an earlier run')
     parser.add_argument('--artifacts', type=Path, help='keep build output and logs here (default: a temporary folder, removed after)')
     parser.add_argument('--dotnet', help='path of the dotnet program (default: DOTNET, then PATH)')
     parser.add_argument('--client', metavar='DIR', help='your Hearthstone folder (or its Managed folder): copy its libraries into '
                         'references/game so the client-tier suites can run')
     parser.add_argument('--ci', action='store_true', help='what GitHub runs: only the suites that need no client; any skip is a failure')
+    parser.add_argument('-j', '--jobs', type=int, default=1, metavar='N', help='run up to N suites in parallel (default: 1)')
     parser.add_argument('-v', '--verbose', action='store_true', help='show each suite output while it runs')
     return parser.parse_args(argv)
 
 
 def main(argv=None, *, strict_transport=None):
     args = parse(argv)
-    if args.list:
-        width = max(len(suite.name) for suite in SUITES)
-        for suite in SUITES:
-            say(f'{suite.name.ljust(width)}  [{suite.tier}]  {suite.what}')
-        return 0
     try:
         unknown = [name for name in args.suite if name not in BY_NAME]
         if unknown:
             raise Usage('unknown suite: ' + ', '.join(unknown) + ' (see --list)')
         if args.ci and args.client:
             raise Usage('--ci runs only the suites that need no client, so it cannot be combined with --client')
+        if args.shard is not None and args.suite:
+            raise Usage('--shard cannot be combined with --suite')
+        if args.jobs < 1:
+            raise Usage(f'invalid --jobs {args.jobs}: must be at least 1')
         chosen = [BY_NAME[name] for name in args.suite] if args.suite else SUITES
         if args.ci:
             if any(suite.tier == 'client' for suite in chosen) and args.suite:
                 raise Usage('--ci cannot run a client-tier suite: ' + ', '.join(suite.name for suite in chosen if suite.tier == 'client'))
             chosen = [suite for suite in chosen if suite.tier == 'ci']
+        if args.shard is not None:
+            index, total = parse_shard(args.shard)
+            chosen = select_shard(chosen, index, total)
+        if args.list:
+            width = max((len(suite.name) for suite in chosen), default=0)
+            for suite in chosen:
+                say(f'{suite.name.ljust(width)}  [{suite.tier}]  {suite.what}')
+            return 0
         managed = find_managed(args.client) if args.client else None
         if args.no_build and not args.artifacts:
             raise Usage('--no-build needs --artifacts, the folder of an earlier run')
@@ -474,22 +644,49 @@ def main(argv=None, *, strict_transport=None):
     else:
         temporary = tempfile.mkdtemp(prefix='solostone-tests-')
         artifacts = Path(temporary)
-    results = []
+    results = [None] * len(chosen)
     try:
         runner = Runner(dotnet, artifacts, not args.no_build, args.verbose, strict_transport=strict_transport)
         say(f'run.py: {len(chosen)} suites, artifacts in {artifacts}')
-        for suite in chosen:
-            say(f'--- {suite.name}')
-            reason = suite.skip_reason()
-            if reason:
-                results.append((suite.name, None, 0.0, None))
-                say(f'SKIP {suite.name}: {reason}')
-                continue
-            ok, seconds, log = runner.run(suite)
-            results.append((suite.name, ok, seconds, log))
-            say(f'{"PASS" if ok else "FAIL"} {suite.name} ({seconds:.0f}s)')
-            if not ok and not args.verbose:
-                say(tail(log))
+        skip_reasons = [suite.skip_reason() for suite in chosen]
+        runnable = [suite for suite, reason in zip(chosen, skip_reasons) if reason is None]
+        batched_ok, batched_count, batched_seconds = runner.batch_build(runnable)
+        if batched_count:
+            if batched_ok:
+                say(f'run.py: prebuilt {batched_count} projects ({batched_seconds:.0f}s)')
+            else:
+                say(f'run.py: parallel prebuild failed ({batched_seconds:.0f}s); falling back to per-suite builds')
+        if args.jobs == 1:
+            for index, (suite, reason) in enumerate(zip(chosen, skip_reasons)):
+                say(f'--- {suite.name}')
+                if reason:
+                    results[index] = (suite.name, None, 0.0, None)
+                    say(f'SKIP {suite.name}: {reason}')
+                    continue
+                ok, seconds, log = runner.run(suite)
+                results[index] = (suite.name, ok, seconds, log)
+                say(f'{"PASS" if ok else "FAIL"} {suite.name} ({seconds:.0f}s)')
+                if not ok and not args.verbose:
+                    say(tail(log))
+        else:
+            pending = []
+            for index, (suite, reason) in enumerate(zip(chosen, skip_reasons)):
+                if reason:
+                    results[index] = (suite.name, None, 0.0, None)
+                    say(f'SKIP {suite.name}: {reason}')
+                else:
+                    pending.append((index, suite))
+            # Start heavier suites first so long ones do not trail at the end of a parallel run.
+            pending.sort(key=lambda item: (-SHARD_WEIGHTS.get(item[1].name, 10), item[0]))
+            with ThreadPoolExecutor(max_workers=args.jobs) as pool:
+                futures = {pool.submit(runner.run, suite): (index, suite) for index, suite in pending}
+                for future in as_completed(futures):
+                    index, suite = futures[future]
+                    ok, seconds, log = future.result()
+                    results[index] = (suite.name, ok, seconds, log)
+                    say(f'{"PASS" if ok else "FAIL"} {suite.name} ({seconds:.0f}s)')
+                    if not ok and not args.verbose:
+                        say(tail(log))
         say()
         width = max(len(name) for name, *_ in results)
         for name, ok, seconds, log in results:

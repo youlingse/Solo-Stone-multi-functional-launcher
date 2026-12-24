@@ -46,7 +46,7 @@ namespace SabberStoneCore.Actions
                 (activation.TargetCondition == null || activation.TargetCondition(controller, target)) &&
                 !minion.Untouchable && !minion.IsDormant && !minion.ToBeDestroyed &&
                 (minion.Controller == controller ||
-                 (!minion.IsImmune && !(minion._modifiedStealth ?? minion.Card.Stealth) && !minion.CantBeTargetedByOpponents));
+                 (!minion.IsImmune && !minion.HasStealth && !minion.CantBeTargetedByOpponents));
         }
 
         public static bool Activate(Controller controller, IPlayable actor, IPlayable target = null)
@@ -59,7 +59,7 @@ namespace SabberStoneCore.Actions
             using var resolution = game.Resolution.Sequence(ResolutionKind.EffectResolution, game, source);
             var activation = source.Power.LocationActivation;
             bool finalCharge = source.Durability == 1;
-            bool clearBeforeEffect = finalCharge && activation.RequiresFreeSlot;
+            bool clearBeforeEffect = finalCharge && (activation.RequiresFreeSlot || activation.ClearsSlotBeforeFinalEffect);
             bool resumable = activation.Task is SabberStoneCore.Tasks.SuspendableTask;
             if (resumable) source[PendingActivation] = clearBeforeEffect ? 3 : finalCharge ? 2 : 1;
             if (game.History) game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.PLAY, source.Id, "", 0, target?.Id ?? 0));

@@ -20,7 +20,7 @@ using System.Collections.Generic;
 namespace SabberStoneCore.Config
 {
 	/// <summary>Pool policy of a match for random generation.</summary>
-	public enum GenerationFormat { Standard, Wild }
+	public enum GenerationFormat { Standard, Wild, Classic }
 
 	/// <summary>
 	/// Holds all configuration values to create a new <see cref="Game"/> instance.
@@ -120,6 +120,9 @@ namespace SabberStoneCore.Config
 		/// </summary>
 		/// <value><see cref="FormatType"/></value>
 		public FormatType FormatType { get; set; } = FormatType.FT_STANDARD;
+        // An Arena match uses drafted lists. Classic format and class restrictions still apply.
+        public bool DraftedDecks { get; set; }
+
 
 		/// <summary>
 		/// Gets or sets the deck of the player with index 1.</summary>
@@ -208,14 +211,25 @@ namespace SabberStoneCore.Config
 
 		/// <summary>
 		/// Which card pool this match's random effects (random minions, random cards, random spells, Discover)
-		/// draw from. It is the match's pool policy and is deliberately not derived from <see cref="FormatType"/>,
-		/// which also reaches the client. Wild is Standard plus an empty extension hook until Wild pools exist.
+		/// draw from. Classic matches always use the Classic pool. Other formats use this setting independently
+		/// of the client format. Wild is Standard plus an empty extension hook until Wild pools exist.
 		/// </summary>
 		public GenerationFormat PoolFormat { get; set; } = GenerationFormat.Standard;
+		internal GenerationFormat EffectivePoolFormat => FormatType == FormatType.FT_CLASSIC ? GenerationFormat.Classic : PoolFormat;
 
 		// Replay hosts set this for records written before the random pool policy was recorded: they keep the
 		// frozen legacy lists, like UnversionedDarkGiftReplay does for gifts. MemberwiseClone preserves it.
 		internal bool UnversionedRandomPoolReplay { get; set; }
+
+		// This historical format shared Loti and transform option tags, advertised two branches,
+        // and left chosen GENERAL previews visible. Keep the serialized field name.
+		internal bool LegacyTransformedOptionTags { get; set; }
+
+        // Replays recorded before branch effects and native hero-power sub-options.
+        internal bool LegacyChoiceResolution { get; set; }
+
+        // Journals recorded before #574 shuffled each replaced card back immediately.
+        internal bool LegacyMulliganOrder { get; set; }
 
 		// Set by Game.MarkSearchCopy on an NPC's search copy; MemberwiseClone carries it to every clone of that copy.
 		internal bool SearchCopy { get; set; }
@@ -233,8 +247,30 @@ namespace SabberStoneCore.Config
 		/// </summary>
 		public bool DrawWithRandom { get; set; } = false;
 
-		// Run modes (Dungeon Run and later adventures). Setup-only: they shape the game while it is built, and what they set
-		// lives on in entity tags, so snapshots leave them out and a restored game reads their defaults (the ordinary game).
+		// Run modes use these fields at encounter start. The snapshot codec saves them separately so an
+		// adventure restart after a turn rewind can build the encounter again.
+
+		internal bool HasRunSetup => Player1StartingHealth != 0 || Player2StartingHealth != 0 ||
+			Player1StartingMana != 0 || Player2StartingMana != 0 || SkipCoin || Player1RunBossesDefeated != 0 ||
+			Player1Loadout?.Count > 0 || Player2Loadout?.Count > 0 ||
+			Player1StartingBoard?.Count > 0 || Player2StartingBoard?.Count > 0 ||
+			Player1StartingHand?.Count > 0 || Player2StartingHand?.Count > 0 ||
+			Player1StartingWeapon != null || Player2StartingWeapon != null;
+
+        [field: NonSerialized]
+        public Action<Game> PreOpeningSetup { get; set; }
+        [field: NonSerialized]
+        public Action<Game> OpeningChoice { get; set; }
+        public int Player1RunLastSlot { get; set; }
+        public int[] Player1RunSlotIds { get; set; }
+        public int[] Player1RunPassiveSlotIds { get; set; }
+        public string[][] Player1RunEnchantments { get; set; }
+        public Card Player1HeroPower { get; set; }
+        public Card Player2HeroPower { get; set; }
+        public bool ForceFirstPlayer { get; set; }
+        public bool Player1SkipOpeningDraws { get; set; }
+        public bool Player2SkipOpeningDraws { get; set; }
+        public int Player1ExtraOpeningDraws { get; set; }
 
 		/// <summary>Player 1 hero's starting Health; 0 keeps the hero card's own.</summary>
 		[field: NonSerialized]
@@ -274,6 +310,14 @@ namespace SabberStoneCore.Config
 		[field: NonSerialized]
 		public IReadOnlyList<string> Player2StartingBoard { get; set; }
 
+		/// <summary>Weapon equipped on Player 1's hero at the start of the game, before Start of Game triggers.</summary>
+		[field: NonSerialized]
+		public string Player1StartingWeapon { get; set; }
+
+		/// <summary>Weapon equipped on Player 2's hero at the start of the game (e.g. Captain Shivers' Kingsbane).</summary>
+		[field: NonSerialized]
+		public string Player2StartingWeapon { get; set; }
+
 		/// <summary>Cards Player 1 gets in hand after the mulligans, before the first turn (The Darkness's Luminous Candles in
 		/// Dungeon Run); never part of the mulligan.</summary>
 		[field: NonSerialized]
@@ -287,6 +331,11 @@ namespace SabberStoneCore.Config
 		/// Run's "for each Boss you've defeated this run").</summary>
 		[field: NonSerialized]
 		public int Player1RunBossesDefeated { get; set; }
+
+		/// <summary>A co-op boss game (Nefarian Rises!): both players are one team against a boss minion and share one result
+		/// (CoopRules). Setup-only like the run knobs: the mark lives on the game entity.</summary>
+		[field: NonSerialized]
+		public bool Coop { get; set; }
 
 		/// <summary>
 		/// Clones this instance.

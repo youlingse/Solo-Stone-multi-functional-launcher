@@ -13,7 +13,7 @@ internal static class NativeCosmeticsState
     private static JsonNode Card(CollectionDeckSlot slot, CollectionManager manager, CollectionDeck deck)
     {
         var card = new JsonNode {
-            { "cardId", slot.CardID }, { "count", slot.GetCount(TAG_PREMIUM.NORMAL) },
+            { "cardId", slot.CardID }, { "count", slot.SlotCount(TAG_PREMIUM.NORMAL) },
             { "ownedCount", manager.GetOwnedCount(slot.CardID, TAG_PREMIUM.NORMAL) }
         };
         // Retail Fabled companions are non-collectible bundle slots that never reach the collection (ownedCount 0);
@@ -48,7 +48,7 @@ internal static class NativeCosmeticsState
                 DeckRule broken = null;
                 bool filtered = definition != null && ruleset != null && ruleset.Filter(definition, side, out broken);
                 rows.Add(new JsonNode { { "cardId", slot.CardID }, { "owned", slot.Owned },
-                    { "canAddAsOwned", side.CanCardBeAddedAsOwned(slot.CardID, TAG_PREMIUM.NORMAL) },
+                    { "canAddAsOwned", side.CanAddOwnedCard(slot.CardID, TAG_PREMIUM.NORMAL) },
                     { "inSubset", members != null && members.Contains(slot.CardID) },
                     { "validSlot", side.IsValidSlot(slot, false, false, true, null) },
                     { "rulesetFilter", filtered }, { "brokenRule", broken?.Type.ToString() } });
@@ -105,13 +105,16 @@ internal static class NativeCosmeticsState
         var nativeFavorites = new JsonNode();
         foreach (string hero in LocalDecks.PlayerHeroes)
         {
-            string expected = profile.FavoriteHero(hero);
-            ledgerFavorites[hero] = expected;
+            // #188: a class can hold several favourite portraits; the cache must carry them all, in ledger order.
+            var expected = profile.FavoriteHeroes(hero);
+            ledgerFavorites[hero] = TestControlProtocol.List(expected.Cast<object>());
             var values = favorites.FavoriteHeroes.Where(f => (int)f.Item1 == (int)LocalDecks.HeroClass(hero)).ToArray();
-            nativeFavorites[hero] = values.Length == 1 ? values[0].Item2.Name : null;
-            var expectedPremium = (TAG_PREMIUM)NativeUIProjection.FavoritePremium(profile, hero, expected);
-            if (values.Length != 1 || values[0].Item2.Name != expected || values[0].Item2.Premium != expectedPremium)
-                mismatches.Add("favoriteHero:" + hero);
+            nativeFavorites[hero] = TestControlProtocol.List(values.Select(f => f.Item2.Name).Cast<object>());
+            bool matches = values.Length == expected.Count;
+            for (int i = 0; matches && i < values.Length; i++)
+                matches = values[i].Item2.Name == expected[i]
+                    && values[i].Item2.Premium == (TAG_PREMIUM)NativeUIProjection.FavoritePremium(profile, hero, expected[i]);
+            if (!matches) mismatches.Add("favoriteHero:" + hero);
         }
         var expectedHeroes = new HashSet<string>(LocalDecks.PlayerHeroes.Concat(profile.OwnedHeroSkins), StringComparer.Ordinal);
         var ownedHeroes = new HashSet<string>(manager.GetAllCards()
@@ -120,7 +123,7 @@ internal static class NativeCosmeticsState
         var heroes = new JsonList();
         foreach (string hero in expectedHeroes.Union(ownedHeroes).OrderBy(id => id, StringComparer.Ordinal))
         {
-            bool owned = manager.IsCardInCollection(hero, TAG_PREMIUM.NORMAL);
+            bool owned = manager.InCollection(hero, TAG_PREMIUM.NORMAL);
             heroes.Add(new JsonNode { { "cardId", hero }, { "inCollection", owned } });
             if (expectedHeroes.Contains(hero) != ownedHeroes.Contains(hero) || !owned) mismatches.Add("ownedHeroSkin:" + hero);
         }
@@ -193,7 +196,10 @@ internal static class NativeCosmeticsState
                 bool backOk = CardBackMatches(profile, shown, back);
                 if (player.GetCardBackId() != back || !backOk) mismatches.Add("matchCardBack");
                 matchState["deckId"] = deckId;
-                string expectedHero = baseHero == null ? null : profile.DeckHero(deckId, baseHero);
+                var encounter = match.ActiveEncounter;
+                string expectedHero = encounter?.Coop == true ? encounter.PlayerHeroSkin ?? baseHero
+                    : baseHero == null ? null
+                    : profile.DeckHero(deckId, baseHero, new Random(NativeMatch.HeroSeed(match.Seed)));
                 if (!HeroMatches(expectedHero, snapshotHero, hero.GetCardId(), actorHero)) mismatches.Add("matchHero");
             }
         }

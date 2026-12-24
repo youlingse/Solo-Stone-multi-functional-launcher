@@ -14,9 +14,6 @@ using static Core2026Proof;
 // Unregistered (not in the batch manifest), their scenarios kept below and run only with WILD_Y0B_M2E_UNREGISTERED=1:
 //  - BLOCKED-STANDARD GVG_103 Micro Machine and GVG_114 Sneed's Old Shredder (plugin/LocalCardCatalog.cs CoreUnlock rows and
 //    data/progression/core-2026-unlocks.json copy groups): Standard data uses them today. Their scripts are not changed here.
-//  - HELD GVG_112 Mogor the Ogre: its Standard golden games reach it through the legacy random pools, and scripting it (WildGvgTasks.Mogor, the
-//    Forgetful coin on every attack) changes core-2026 game "core-2026-2-vs-core-2026-3-s0-random" (legal-task hash at action 52). The script
-//    stays at base (no effect); the scenario is kept unregistered and FAILS until the card is released with a Standard golden audit.
 //    GVG_103 FAILS its scenario: the legacy script triggers only at the start of its owner's turn (no EitherTurn); the text says each turn.
 // AMOUNT TRAP: the client stores SPELLPOWER as 1; Mini-Mage and Soot Spewer really have Spell Damage +1 (the base value).
 internal static class WildY0bM2EProof
@@ -774,9 +771,15 @@ internal static class WildY0bM2EProof
         var shredder = Summon(p, "GVG_096"); var dummy2 = Summon(p, "GVG_093");
         Fill(p, "GVG_093");
         Check(p.BoardZone.IsFull, "a full board of Mechs");
+        var originalMechs = p.BoardZone.ToArray();
         End(g); End(g);
         Check(Voltron(p) != null && head2.Zone.Type == Zone.GRAVEYARD, "the board empties first, so V-07-TR-0N forms even on a full board");
-        Check(shredder.Zone.Type == Zone.GRAVEYARD && p.BoardZone.Count == 2, "the destroyed Piloted Shredder's Deathrattle also ran: " + p.BoardZone.Count);
+        // Shredder's random 2-drop can be Khadgar (CORE_DAL_575), which doubles V-07-TR-0N to two copies (3 minions total).
+        var drops = p.BoardZone.Where(m => m.Card.Id != "GVG_111t").ToArray();
+        Check(originalMechs.All(m => m.Zone.Type == Zone.GRAVEYARD)
+            && drops.Length == 1 && drops[0].Card.Cost == 2
+            && Count(p, "GVG_111t") == (drops[0].Card.Id is "CORE_DAL_575" or "DAL_575" ? 2 : 1),
+            "the destroyed Piloted Shredder's Deathrattle also ran: " + p.BoardZone.Count);
         // two Heads: only one V-07-TR-0N
         Park(p); Park(opp);
         var hA = (Minion)Play(g, p, id); var hB = (Minion)Play(g, p, id); Summon(p, "GVG_093");
@@ -817,7 +820,7 @@ internal static class WildY0bM2EProof
 
     // ---- GVG_112 Mogor the Ogre -------------------------------------------------------------------------------------
 
-    private static void MogorTheOgre(Game g, Controller p, string id)
+    internal static void MogorTheOgre(Game g, Controller p, string id)
     {
         var opp = p.Opponent;
         var attacker = Summon(p, "CS2_182"); attacker[GameTag.HEALTH] = 400;
@@ -1069,13 +1072,15 @@ internal static class WildY0bM2EProof
         var expensive = Add(p, "CS2_029");
         PlayEntity(g, p, expensive, opp.Hero);
         Check(p.HandZone.Count == 0, "a 4-Cost spell does not count");
-        // current cost, not the printed one: three Sorcerer's Apprentices make a Mage's Fireball cost 1, one makes a Mirror Image cost 0
+        // Check the current cost with a zero-cost setter and the Apprentice's one-mana floor.
         {
             var f = Fresh(8, CardClass.MAGE, CardClass.ROGUE);
             Play(f, f.Player1, id); EmptyHand(f.Player1);
             Summon(f.Player1, "EX1_608");
             var mirror = Add(f.Player1, "CS2_027"); f.DeathProcessingAndAuraUpdate();
-            Check(mirror.Cost == 0, "fixture: Mirror Image costs 0 with an Apprentice");
+            Check(mirror.Cost == 1, "the Apprentice cannot reduce Mirror Image below one");
+            mirror.Cost = 0;
+            Check(mirror.Cost == 0, "an independent effect can set Mirror Image to zero");
             PlayEntity(f, f.Player1, mirror);
             Check(f.Player1.HandZone.Count == 0, "a 1-Cost spell that costs 0 now does not count");
             Summon(f.Player1, "EX1_608"); Summon(f.Player1, "EX1_608");
@@ -1373,8 +1378,10 @@ internal static class WildY0bM2EProof
         // an AoE and attacks still reach them; battlecries too
         var foe = Summon(opp, "CS2_182"); foe.IsExhausted = false;
         Check(opp.Options().Any(t => t.PlayerTaskType == PlayerTaskType.MINION_ATTACK && t.Source?.Id == foe.Id && t.Target?.Id == middle.Id), "attacks can still target them");
+        foreach (var minion in p.BoardZone)
+            minion.BaseHealth = 6;
         PlayEntity(g, opp, Add(opp, "CS2_032"));
-        Check(middle.Damage == 4 && right.Damage == 4, "an AoE still damages them");
+        Check(middle.Damage == 5 && right.Damage == 5, "an AoE still damages them");
         Resume(g, next => Check(!Targetable(Get(next, opp), Add(Get(next, opp), "CS2_029"), Get(next, middle)), "clone / snapshot: the adjacent minion is still Elusive"));
         End(g);
         // my own spells are blocked too, a hand card is not affected
@@ -1525,7 +1532,7 @@ internal static class WildY0bM2EProof
 
     private static void RunUnregistered()
     {
-        foreach (var (id, scenario) in new (string, Action<Game, Controller, string>)[] { ("GVG_103", MicroMachine), ("GVG_114", SneedsOldShredder), ("GVG_112", MogorTheOgre) })
+        foreach (var (id, scenario) in new (string, Action<Game, Controller, string>)[] { ("GVG_103", MicroMachine), ("GVG_114", SneedsOldShredder) })
             try
             {
                 for (int seed = 1; seed <= 3; seed++)

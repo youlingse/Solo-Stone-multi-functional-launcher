@@ -28,13 +28,33 @@ internal static partial class NativeUIProbe
     }
 
     private static bool LocalCardRotated(EntityDef __0, ref bool __result) => AnswerWild(__0, wild => wild, ref __result);
-    private static bool LocalWildCard(EntityDef __0, ref bool __result) => AnswerWild(__0, wild => wild, ref __result);
-    private static bool LocalStandardCard(EntityDef __0, ref bool __result) => AnswerWild(__0, wild => !wild, ref __result);
+    private static bool LocalWildCard(EntityDef __0, ref bool __result)
+    {
+        if (ClassicPrinting(__0)) { __result = false; return false; }
+        return AnswerWild(__0, wild => wild, ref __result);
+    }
+
+    private static bool ClassicPrinting(EntityDef def) => active && def != null && def.GetCardSet() == TAG_CARD_SET.VANILLA;
+    private static bool LocalStandardCard(EntityDef __0, ref bool __result)
+    {
+        if (ClassicPrinting(__0)) { __result = false; return false; }
+        return AnswerWild(__0, wild => !wild, ref __result);
+    }
 
     private static bool LocalCardValidForFormat(FormatType __0, EntityDef __1, ref bool __result)
     {
+        if (ClassicPrinting(__1))
+        {
+            __result = __0 == FormatType.FT_CLASSIC && LocalDecks.IsLegalClassicCard(__1.GetCardId());
+            return false;
+        }
         if (__0 == FormatType.FT_STANDARD) return AnswerWild(__1, wild => !wild, ref __result);
-        if (__0 == FormatType.FT_WILD) return AnswerWild(__1, wild => true, ref __result);
+        if (__0 == FormatType.FT_WILD)
+        {
+            if (!active || __1 == null) return true;
+            __result = LocalDecks.IsLegalWildCard(__1.GetCardId());
+            return false;
+        }
         return true;
     }
 
@@ -45,11 +65,14 @@ internal static partial class NativeUIProbe
         result = answer(wild.Value); return false;
     }
 
-    // Postfix: only an INVALID answer is replaced, so a card with a real set (and every non-SoloStone card) is untouched.
+    // Present retired Hall of Fame and set-less Wild cards under Legacy. Owned grants from an unreleased set
+    // present as EVENT (#517), so they do not expose the rest of the set.
     private static void LocalFallbackCardSet(EntityBase __instance, ref TAG_CARD_SET __result)
     {
-        if (__result != TAG_CARD_SET.INVALID || !active) return;
-        int? set = NativeUIProjection.NativeFallbackSet(active, __instance?.GetCardId());
+        if (!active) return;
+        string id = __instance?.GetCardId();
+        int? set = NativeUIProjection.NativeFallbackSet(active, id, (int)__result)
+            ?? NativeUIProjection.NativeGrantOnlyCardSet(active, Profile, id, (int)__result);
         if (set.HasValue) __result = (TAG_CARD_SET)set.Value;
     }
 }

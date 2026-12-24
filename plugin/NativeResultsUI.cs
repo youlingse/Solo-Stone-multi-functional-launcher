@@ -1,4 +1,5 @@
 using System;
+#if !SOLOSTONE_PROGRESSION_TESTS
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -52,7 +53,6 @@ internal static class NativeResultsUI
     internal static bool GameplayPresentation => (flow.BoxesInGameplay || flow.KeepsAchievementInGameplay) && ClientBridge.OwnsLocalPostMatch;
     internal static bool PresentsInGameplay => GameplayPresentation && NativeUIProbe.GameplayRewardContextReady
         && flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentation?.Id;
-    internal static bool CanAcknowledge(string match) => flow.Receipt?.MatchId == match && flow.CanAcknowledge;
     internal static bool BlocksEscape => tierOnly.BlocksEscape(flow.BlocksEscape && flow.Receipt?.MatchId == NativeUIProbe.RewardProfile?.PendingRewardPresentation?.Id
         && (ClientBridge.OwnsLocalPostMatch || NativeUIProbe.RewardContextReady));
     internal static bool CanStart => tierOnly.CanStart(NativeUIProbe.RewardProfile?.PendingRewardPresentation != null);
@@ -211,11 +211,13 @@ internal static class NativeResultsUI
             AccessTools.Property(continueText.GetType(), "Text").SetValue(continueText, GameStrings.Get("GLOBAL_CLICK_TO_CONTINUE"), null);
             ((Component)continueText).gameObject.SetActive(false);
             ((Component)Get(__instance, "m_noGoldRewardText")).gameObject.SetActive(false);
-            inputCamera = CameraUtils.FindFirstByLayerMask(1 << 19);
+            bool phone = UniversalInputManager.UsePhoneUI;
+            if (phone) SetLayer(__instance.m_hitbox.gameObject);
+            inputCamera = phone ? NativeUiTree.CameraOf(__instance.m_hitbox.gameObject) : CameraUtils.FindFirstByLayerMask(1 << 19);
             // Balance only our registration; existing scene registrations remain scene-owned.
             cameraAdded = inputCamera != null && !((System.Collections.IList)Get(PegUI.Get(), "m_UICams")).Contains(inputCamera);
             if (cameraAdded) PegUI.Get().AddInputCamera(inputCamera);
-            SetLayer(__instance.m_hitbox.gameObject);
+            if (!phone) SetLayer(__instance.m_hitbox.gameObject);
             SetLayer(((Component)continueText).gameObject);
             Set(__instance, "m_screenEffectsHandle", new ScreenEffectsHandle(__instance));
         }
@@ -257,7 +259,10 @@ internal static class NativeResultsUI
         if (tierOnly.Active || match == null || flow.Receipt?.MatchId == match.Id) return;
         // A pending receipt without its owned gameplay scene is a restart: it waits for a settled HUB.
         if (!LocalResultsFlow.CanBeginPending(ClientBridge.OwnsLocalPostMatch, inHub)) return;
-        LocalResultsReceipt receipt = LocalResultsReceipt.FromHistory(profile.History, match, profile.ProgressionCards, profile.GrindTier);
+        string format = CasualRules.IsClassic(match.Mode) ? LocalProfile.ClassicFormat
+            : CasualRules.IsWild(match.Mode) ? LocalProfile.WildFormat : LocalProfile.StandardFormat;
+        LocalResultsReceipt receipt = LocalResultsReceipt.FromHistory(profile.History, match, profile.ProgressionCards, profile.GrindTier,
+            LocalProfile.LatestSeasonReset(profile.Ledger, format));
         // Settlement already moved the pet ledger. Publish it without the XP event now, so no later cache diff can
         // queue a second bar or scroll; the pet moment fires the one event itself from this receipt.
         // If this throws, the next refresh of any kind stays silent (PendingSilentPets) instead of re-firing the event.
@@ -318,16 +323,18 @@ internal static class NativeResultsUI
         try
         {
             var r = flow.Receipt;
-            var league = NativeUIProbe.ResolveMedalLeague(r.Position(false), out _);
+            var format = r.Classic ? PegasusShared.FormatType.FT_CLASSIC : r.Wild ? PegasusShared.FormatType.FT_WILD : PegasusShared.FormatType.FT_STANDARD;
+            string formatName = r.Classic ? LocalProfile.ClassicFormat : r.Wild ? LocalProfile.WildFormat : LocalProfile.StandardFormat;
+            var league = NativeUIProbe.ResolveMedalLeague(r.Position(false), out _, formatName);
             int top = league.Ranks.Max(row => row.StarLevel);
             var rows = league.Ranks.Select(row => new LadderRankRow {
                 StarLevel = row.StarLevel, Stars = row.Stars, Legend = row.StarLevel == top }).ToArray();
             var before = NativeUIProbe.ProjectMedal(LadderRules.Medal(r.Position(false), league.ID, rows, r.ArrivedByWinBefore, r.Pace.Ladder),
-                r.Ladder.RatingBefore, r.SeasonGamesBefore, r.SeasonWinsBefore);
+                r.Ladder.RatingBefore, r.SeasonGamesBefore, r.SeasonWinsBefore, format: format, lifetimeGames: r.LifetimeGamesBefore, playerRank: r.Ladder.LegendNumberBefore);
             var after = NativeUIProbe.ProjectMedal(LadderRules.Medal(r.Position(true), league.ID, rows, r.ArrivedByWinAfter, r.Pace.Ladder),
-                r.Ladder.RatingAfter, r.SeasonGamesAfter, r.SeasonWinsAfter);
+                r.Ladder.RatingAfter, r.SeasonGamesAfter, r.SeasonWinsAfter, format: format, lifetimeGames: r.LifetimeGamesAfter, playerRank: r.Ladder.LegendNumberAfter);
             var translator = new MedalInfoTranslator(after, before);
-            rankChange = translator.GetChangeType(NativeUIProbe.LocalDeckFormat).ToString();
+            rankChange = translator.GetChangeType(format).ToString();
             NativeRewardUI.LoadRaw(RankPrefab, raw => {
                 if (!flow.IsCurrent(match, generation, LocalResultsPhase.Rank)) return;
                 GameObject instance = null;
@@ -339,7 +346,7 @@ internal static class NativeResultsUI
                     finally { instantiatingRank = false; }
                     foreach (var array in instance.GetComponentsInChildren<RankedStarArray>(true)) TrackRankArray(array);
                     rank = instance.GetComponent<RankChangeTwoScoop_NEW>() ?? throw new InvalidOperationException("Rank component missing.");
-                    rank.Initialize(translator, NativeUIProbe.LocalDeckFormat, () => {
+                    rank.Initialize(translator, format, () => {
                         if (!flow.IsCurrent(match, generation, LocalResultsPhase.Rank)) return;
                         rankClickable = false; rank = null;
                         flow.Complete(match, generation, LocalResultsPhase.Rank);
@@ -508,11 +515,8 @@ internal static class NativeResultsUI
     internal static void BoxesCompleted()
     { if (flow.Receipt != null) flow.Complete(flow.Receipt.MatchId, flow.Generation, LocalResultsPhase.Boxes); }
     internal static void PresentNoItems(Func<Action, bool> showPopup, Action continued) => flow.PresentNoItems(showPopup, continued);
-    internal static void Acknowledged()
-    {
-        if (flow.Receipt == null || !flow.Acknowledge(flow.Receipt.MatchId, flow.Generation)) return;
-        flow.Complete(flow.Receipt.MatchId, flow.Generation, LocalResultsPhase.Acknowledged);
-    }
+    internal static bool TryAcknowledgeAndRoute(string match, Action acknowledge, Action<Exception> onSaveError, Action<ArenaMode?> navigate) =>
+        LocalRewardRoute.TryAcknowledgeAndRoute(flow, match, acknowledge, onSaveError, navigate);
 
     internal static void RouteCompleted(string match)
     { flow.Complete(match, flow.Generation, LocalResultsPhase.RouteChoice); }
@@ -542,4 +546,26 @@ internal static class NativeResultsUI
         if (tier != null || element != null) UiRules.Finish(snapshot);
     }
 
+}
+#endif
+
+internal static class LocalRewardRoute
+{
+    // A save failure is handled by the retry UI and leaves this receipt ready for another attempt.
+    internal static bool TryAcknowledgeAndRoute(LocalResultsFlow flow, string match, Action acknowledge,
+        Action<Exception> onSaveError, Action<ArenaMode?> navigate)
+    {
+        var receipt = flow.Receipt;
+        if (receipt == null || receipt.MatchId != match || !flow.CanAcknowledge) return false;
+        int generation = flow.Generation;
+        try { acknowledge(); }
+        catch (Exception error)
+        {
+            onSaveError(error);
+            return true;
+        }
+        if (flow.Acknowledge(match, generation) && flow.Complete(match, generation, LocalResultsPhase.Acknowledged))
+            navigate(receipt.Arena ? receipt.ArenaMode : (ArenaMode?)null);
+        return true;
+    }
 }

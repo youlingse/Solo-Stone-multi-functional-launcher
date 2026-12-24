@@ -7,6 +7,21 @@ using EngineCard = SabberStoneCore.Model.Card;
 
 public enum DeckStyle { Tempo, Value, Control, Frost, Combo }
 
+// Separate from LocalDecks: recording a missing startup binding must never initialize the engine.
+internal static class ClassicCompatibility
+{
+    internal static string UnavailableReason { get; private set; }
+    internal static bool Recipes = true, Decorations = true;
+    internal static bool Enabled => UnavailableReason == null;
+    internal static void CheckCatalog(Action configure)
+    {
+        if (!Enabled) return;
+        try { configure(); }
+        catch (Exception error) when (!(error is OutOfMemoryException)) { Disable("Classic catalog: " + error.Message); }
+    }
+    internal static void Disable(string reason) { if (UnavailableReason == null) UnavailableReason = reason; }
+}
+
 public sealed class LocalSideboard : LocalDeckCardContainer
 {
     public string Source;
@@ -24,31 +39,43 @@ public sealed class LocalDeck
         var rows = (selections ?? Enumerable.Empty<LocalSideboard>()).ToArray();
         LocalDecks.ValidateNativeSave(cards, rows, complete);
         var next = rows.ToDictionary(row => row.Source, row => row.Cards.ToArray());
-        if (Id == "custom" && !allowInactive && next.SelectMany(row => row.Value).Any(id => !LocalCardCatalog.InActiveMeta(Cards.FromId(id))))
+        if (Id == "custom" && !allowInactive && !IsWild && next.SelectMany(row => row.Value).Any(id => !LocalCardCatalog.InActiveMeta(Cards.FromId(id))))
             throw new InvalidOperationException("Sideboard card is outside the active meta.");
         sideboards = next;
         return this;
     }
     public List<string> CardIds => cards.ToList();
+    internal bool IsClassic { get; }
+    internal bool IsWild { get; }
+    internal bool Drafted { get; }
     internal LocalDeck(string id, string name, string hero, string opponent, string strategy, DeckStyle style,
-        string[] pairs, string[] singles = null, string source = null)
+        string[] pairs, string[] singles = null, string source = null, bool classic = false, bool wild = false, bool drafted = false)
     {
         Id = id; Name = name; Hero = hero; Opponent = opponent; Strategy = strategy; Style = style; Source = source;
+        IsClassic = classic;
+        IsWild = wild;
+        Drafted = drafted;
         cards = pairs.SelectMany(card => new[] { card, card }).Concat(singles ?? new string[0]).ToArray();
         LocalDecks.ValidateFabled(cards);
     }
-    internal LocalDeck(string name, string hero, string[] cardIds)
+    internal LocalDeck(string name, string hero, string[] cardIds, bool classic = false, bool wild = false)
     {
-        Id = "custom"; Name = name; Hero = hero; Opponent = "Custom deck"; Strategy = "Custom deck";
+        IsClassic = classic; IsWild = wild; Id = "custom"; Name = name; Hero = hero; Opponent = "Custom deck"; Strategy = "Custom deck";
         Style = DeckStyle.Value; Source = null; cards = cardIds.ToArray();
         LocalDecks.ValidateFabled(cards);
     }
     public List<EngineCard> Build()
     {
+        if (IsClassic && !ClassicCompatibility.Enabled) throw new InvalidOperationException("Classic is unavailable on this client.");
+        if (IsWild && Id == "custom" && !LocalCardCatalog.WithinCopyLimits(cards))
+            throw new InvalidOperationException("Deck exceeds the playable copy limit across printings.");
         var result = cards.Select(Cards.FromId).ToList();
         if (result.Count != LocalDecks.DeckSize(cards) || result.Any(c => c == null)) throw new InvalidOperationException("Invalid local deck " + Id);
 #if ENGINE_SOURCE
-        SabberStoneCore.Actions.DeckbuildingRules.Validate(cards, sideboards, SabberStoneCore.Enums.FormatType.FT_WILD);
+        if (!IsClassic && result.Any(c => Cards.IsFormatLegal(c, SabberStoneCore.Enums.FormatType.FT_CLASSIC)))
+            throw new InvalidOperationException("Mixed Classic deck: " + Id);
+        SabberStoneCore.Actions.DeckbuildingRules.Validate(cards, sideboards,
+            IsClassic ? SabberStoneCore.Enums.FormatType.FT_CLASSIC : SabberStoneCore.Enums.FormatType.FT_WILD, drafted: Drafted);
 #endif
         return result;
     }
@@ -56,6 +83,7 @@ public sealed class LocalDeck
 
 public static class LocalDecks
 {
+    internal const string ClassicProofId = "test-classic-druid";
     static LocalDecks()
     {
 #if ENGINE_SOURCE
@@ -71,7 +99,7 @@ public static class LocalDecks
 
     // The vendor engine has no definitions for these cards; source-engine proofs check this against tag 997.
     internal static readonly IReadOnlyDictionary<string, int> VendorDeckSizes = new Dictionary<string, int>(StringComparer.Ordinal) {
-        ["JAIL_430"] = 20, ["TIME_005"] = 40
+        ["JAIL_430"] = 20, ["REV_018"] = 40, ["TIME_005"] = 40
     };
 
     public static int DeckSize(IEnumerable<string> ids)
@@ -131,6 +159,198 @@ public static class LocalDecks
 
     public static readonly IReadOnlyList<string> PlayerHeroes = Array.AsReadOnly(
         LocalCoreProgression.Heroes.Where(IsImplementedPlayerHero).ToArray());
+
+    public static readonly IReadOnlyList<string> ClassicHeroes = Array.AsReadOnly(
+        Enumerable.Range(1, 9).Select(i => "HERO_0" + i).ToArray());
+    private static readonly Lazy<EngineCard[]> emptyClassicCards = new Lazy<EngineCard[]>(Array.Empty<EngineCard>);
+    internal static Lazy<EngineCard[]> ClassicCards => ClassicCompatibility.Enabled ? installedClassicCards : emptyClassicCards;
+    private static readonly Lazy<EngineCard[]> installedClassicCards = new Lazy<EngineCard[]>(() =>
+#if ENGINE_SOURCE
+        Cards.All.Where(c => Cards.IsFormatLegal(c, SabberStoneCore.Enums.FormatType.FT_CLASSIC)).ToArray()
+#else
+        Array.Empty<EngineCard>()
+#endif
+    );
+    private static readonly Lazy<HashSet<string>> classicIds = new Lazy<HashSet<string>>(() =>
+        new HashSet<string>(ClassicCards.Value.Select(c => c.Id), StringComparer.Ordinal));
+    internal static readonly Lazy<Dictionary<string, EngineCard>> ClassicLedger = new Lazy<Dictionary<string, EngineCard>>(() =>
+#if ENGINE_SOURCE
+        SabberStoneCore.Loader.InstalledClassicDefinitions.CollectionLedger().ToDictionary(c => c.Id, StringComparer.Ordinal)
+#else
+        new Dictionary<string, EngineCard>(StringComparer.Ordinal)
+#endif
+    );
+    internal static bool StoredClassicCard(string id) => id != null && id.StartsWith("VAN_", StringComparison.Ordinal) && ClassicLedger.Value.ContainsKey(id);
+    internal static bool HiddenClassicCard(string id) => StoredClassicCard(id) && (!ClassicCompatibility.Enabled || ClassicCards.Value.Length == 0);
+    internal static EngineCard StoredCard(string id) => id != null && id.StartsWith("VAN_", StringComparison.Ordinal)
+        && ClassicLedger.Value.TryGetValue(id, out var card) ? card : Cards.FromId(id);
+    public static bool IsLegalClassicCard(string id) => ClassicCompatibility.Enabled && id != null && classicIds.Value.Contains(id);
+    // Only the original collectible and its VAN printing share ownership. Core and expansion reprints keep their own rules.
+    private static readonly Lazy<Dictionary<string, string>> classicCounterparts = new Lazy<Dictionary<string, string>>(() =>
+    {
+        var pairs = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string classic in ClassicLedger.Value.Keys)
+        {
+            string legacy = classic.Substring(4);
+            if (!IsWildCollectionCard(legacy)) continue;
+            pairs.Add(classic, legacy);
+            pairs.Add(legacy, classic);
+        }
+        return pairs;
+    });
+
+    internal static string ClassicCounterpart(string id) =>
+        id != null && classicCounterparts.Value.TryGetValue(id, out string counterpart) ? counterpart : null;
+
+    internal static IEnumerable<string> VisibleCollectionPrintings(string id)
+    {
+        yield return id;
+        string counterpart = ClassicCounterpart(id);
+        if (counterpart != null && !HiddenClassicCard(counterpart)) yield return counterpart;
+    }
+
+    private static readonly Lazy<EngineCard[]> wildCards = new Lazy<EngineCard[]>(() =>
+#if ENGINE_SOURCE
+        SabberStoneCore.Loader.WildCatalog.AdmittedIds.Select(Cards.FromId).Where(c => c != null).ToArray()
+#else
+        Array.Empty<EngineCard>()
+#endif
+    );
+    private static readonly Lazy<HashSet<string>> wildIds = new Lazy<HashSet<string>>(() =>
+        new HashSet<string>(WildCards.Value.Select(c => c.Id), StringComparer.Ordinal));
+    internal static Lazy<EngineCard[]> WildCards => wildCards;
+    public static bool IsAdmittedWildCard(string id) => id != null && wildIds.Value.Contains(id);
+    // The Legacy manifest excludes quarantined cards. Admit its collectible, ledger-backed cards to Wild.
+    // Every LocalCardCatalog.Current id is in LocalProfile's ledger index, so LocalProfile.KnownLedgerCard reduces
+    // here to !HiddenClassicCard (see LocalShop.KnownStoredCard); spelled out so standalone projects compile too.
+    private static readonly Lazy<HashSet<string>> legacyIds = new Lazy<HashSet<string>>(() =>
+        new HashSet<string>(LocalCardCatalog.Current.Where(card => card.Collectible && !HiddenClassicCard(card.Id))
+            .Select(card => card.Id), StringComparer.Ordinal));
+    internal static bool IsWildCollectionCard(string id) => id != null && (legacyIds.Value.Contains(id) || IsAdmittedWildCard(id));
+    internal static IEnumerable<EngineCard> HallOfFameCollectionCards => LocalCardCatalog.Current
+        .Where(card => card.Set == SabberStoneCore.Enums.CardSet.HOF && IsWildCollectionCard(card.Id));
+    public static bool IsLegalWildCard(string id) => id != null && !StoredClassicCard(id)
+        && (IsWildCollectionCard(id) || LocalCardCatalog.IsStandardId(id));
+    internal static bool WildEnabled => WildCards.Value.Length != 0;
+    internal static LocalDeck WildDraft(string name, string hero, string[] ids, IEnumerable<LocalSideboard> boards, bool complete, bool stored = false)
+    {
+        if (ids == null) throw new ArgumentNullException(nameof(ids));
+        var rows = (boards ?? Enumerable.Empty<LocalSideboard>()).ToArray();
+        if (ids.Any(StoredClassicCard) || rows.SelectMany(b => (IEnumerable<string>)b?.Cards ?? Array.Empty<string>()).Any(StoredClassicCard))
+            throw new InvalidOperationException("Classic cards require a Classic deck.");
+        var allIds = ids.Concat(rows.SelectMany(b => (IEnumerable<string>)b?.Cards ?? Array.Empty<string>())).ToArray();
+        if (stored)
+        {
+            if (string.IsNullOrEmpty(hero) || !LocalCoreProgression.Heroes.Contains(hero)) throw new InvalidOperationException("Unsupported local hero.");
+            Draft(name, "HERO_08", Array.Empty<string>());
+            if (ids.Length > DraftLimit(ids)) throw new InvalidOperationException("Local draft exceeds its deck-size limit.");
+            foreach (string id in allIds)
+            {
+                if (string.IsNullOrEmpty(id)) throw new InvalidOperationException("Unknown local card.");
+                try { if (Cards.FromId(id) == null) throw new InvalidOperationException("Unknown local card."); }
+                catch (KeyNotFoundException) { throw new InvalidOperationException("Unknown local card."); }
+            }
+            return new LocalDeck(name, hero, ids, classic: false, wild: true).WithSideboards(rows, complete, allowInactive: true);
+        }
+        if (allIds.Any(id => !IsLegalWildCard(id)))
+            throw new InvalidOperationException("Card is not admitted for Wild play.");
+        var allowed = allIds.Distinct(StringComparer.Ordinal).ToArray();
+        var deck = CreateCustom(name, hero, ids, PlayerHeroes, allowed, complete, classic: false, wild: true);
+        return deck.WithSideboards(rows, complete, allowInactive: true);
+    }
+    // Only native Play opts into the budget lists. Keep the Basic IDs and order for old saves.
+    private static LocalDeck[] classicLoaners;
+    internal static bool ClassicLoanersReady => classicLoaners != null && ClassicCompatibility.Enabled;
+    internal static void ConfigureClassicLoaners(bool enabled)
+    {
+        classicLoaners = null;
+        if (!enabled || ClassicStarters.Count == 0) return;
+        classicLoaners = ClassicStarters.Select(BudgetLoaner).ToArray();
+    }
+
+    private static LocalDeck BudgetLoaner(LocalDeck starter)
+    {
+        LocalDeck Make(string name, DeckStyle style, string strategy, string[] pairs, params string[] singles)
+        {
+            var deck = new LocalDeck(starter.Id, name, starter.Hero, name, strategy, style, pairs, singles, classic: true);
+            // Validate the whole group before publishing any of it to the picker.
+            ClassicDraft(name, starter.Hero, deck.CardIds.ToArray(), null, true);
+            return deck;
+        }
+
+        switch (starter.Hero)
+        {
+            case "HERO_01":
+                return Make("Enrage Warrior", DeckStyle.Tempo,
+                    "Trade with Fiery War Axe while you build a board. Save Inner Rage for a Grommash finish. Try Battle Rage for extra draw.",
+                    new[] { "VAN_CS2_106", "VAN_CS2_108", "VAN_EX1_400", "VAN_EX1_603", "VAN_EX1_393", "VAN_EX1_604", "VAN_NEW1_011",
+                        "VAN_EX1_398", "VAN_EX1_007", "VAN_EX1_019", "VAN_CS2_182", "VAN_EX1_067", "VAN_CS2_105", "VAN_EX1_066" }, "VAN_EX1_414", "VAN_EX1_607");
+            case "HERO_02":
+                return Make("Totem Shaman", DeckStyle.Value,
+                    "Set up totems between trades. Save Rockbiter Weapon for two swings with Al'Akir. Try Earth Shock against Taunt.",
+                    new[] { "VAN_CS2_045", "VAN_EX1_238", "VAN_EX1_565", "VAN_EX1_248", "VAN_EX1_246", "VAN_CS2_042", "VAN_EX1_008",
+                        "VAN_EX1_556", "VAN_EX1_019", "VAN_CS2_182", "VAN_CS2_179", "VAN_EX1_259", "VAN_EX1_284", "VAN_EX1_066" }, "VAN_NEW1_010", "VAN_CS2_046");
+            case "HERO_03":
+                return Make("Tempo Rogue", DeckStyle.Tempo,
+                    "Use Backstab to trigger SI:7 Agent or grow Edwin. Try Blade Flurry with Deadly Poison to clear a crowded board.",
+                    new[] { "VAN_CS2_072", "VAN_CS2_074", "VAN_EX1_124", "VAN_EX1_131", "VAN_EX1_134", "VAN_EX1_556", "VAN_EX1_008",
+                        "VAN_EX1_019", "VAN_CS2_182", "VAN_EX1_284", "VAN_EX1_067", "VAN_EX1_581", "VAN_EX1_096", "VAN_EX1_129" }, "VAN_EX1_613", "VAN_CS2_076");
+            case "HERO_04":
+                return Make("Midrange Paladin", DeckStyle.Value,
+                    "Shield your minions to trade up, then let Tirion close the game. Try Stampeding Kodo with Aldor Peacekeeper.",
+                    new[] { "VAN_EX1_008", "VAN_EX1_362", "VAN_NEW1_019", "VAN_EX1_556", "VAN_CS2_097", "VAN_CS2_093", "VAN_CS2_092",
+                        "VAN_EX1_382", "VAN_CS2_182", "VAN_CS2_094", "VAN_EX1_019", "VAN_CS2_179", "VAN_EX1_066", "VAN_EX1_067" }, "VAN_EX1_383", "VAN_EX1_619");
+            case "HERO_05":
+                return Make("Beast Hunter", DeckStyle.Tempo,
+                    "Play Starving Buzzard before Unleash the Hounds to refill your hand. Finish with Leeroy. Try Freezing Trap against big threats.",
+                    new[] { "VAN_CS2_084", "VAN_DS1_175", "VAN_CS2_237", "VAN_NEW1_031", "VAN_EX1_539", "VAN_DS1_070", "VAN_EX1_538",
+                        "VAN_EX1_534", "VAN_EX1_531", "VAN_CS2_120", "VAN_EX1_536", "VAN_EX1_610", "VAN_CS2_171", "VAN_DS1_184" }, "VAN_EX1_116", "VAN_EX1_617");
+            case "HERO_06":
+                return Make("Token Druid", DeckStyle.Combo,
+                    "Cast cheap spells with Violet Teacher in play. Finish with Savage Roar and Force of Nature. Try Keeper of the Grove for silence.",
+                    new[] { "VAN_EX1_169", "VAN_EX1_154", "VAN_EX1_160", "VAN_NEW1_026", "VAN_CS2_012", "VAN_CS2_011", "VAN_EX1_165",
+                        "VAN_EX1_556", "VAN_EX1_008", "VAN_EX1_019", "VAN_CS2_182", "VAN_EX1_284", "VAN_CS2_005", "VAN_CS2_009" }, "VAN_EX1_571", "VAN_NEW1_008");
+            case "HERO_07":
+                return Make("Giant Zoo Warlock", DeckStyle.Tempo,
+                    "Fill the board and play Sea Giant before trading. Keep Doomguard for the finish. Try Scarlet Crusader for staying power.",
+                    new[] { "VAN_EX1_319", "VAN_CS2_065", "VAN_EX1_308", "VAN_EX1_008", "VAN_CS2_188", "VAN_EX1_162", "VAN_NEW1_019",
+                        "VAN_EX1_556", "VAN_EX1_019", "VAN_EX1_093", "VAN_EX1_310", "VAN_EX1_586", "VAN_CS2_189", "VAN_EX1_302", "VAN_CS2_173" });
+            case "HERO_08":
+                return Make("Spell Tempo Mage", DeckStyle.Tempo,
+                    "Grow Mana Wyrm early. Save a cheap spell for Antonidas to make another Fireball. Try Polymorph against big threats.",
+                    new[] { "VAN_NEW1_012", "VAN_CS2_027", "VAN_EX1_277", "VAN_CS2_024", "VAN_EX1_608", "VAN_CS2_023", "VAN_CS2_029",
+                        "VAN_CS2_033", "VAN_EX1_284", "VAN_EX1_556", "VAN_EX1_096", "VAN_EX1_008", "VAN_EX1_019", "VAN_EX1_055" }, "VAN_EX1_559", "VAN_CS2_032");
+            case "HERO_09":
+                return Make("Control Priest", DeckStyle.Control,
+                    "Heal Injured Blademaster with Circle of Healing. Steal small threats with Cabal Shadow Priest. Try Wild Pyromancer for extra clears.",
+                    new[] { "VAN_CS2_235", "VAN_CS2_004", "VAN_CS2_234", "VAN_EX1_622", "VAN_CS1_112", "VAN_CS2_181", "VAN_EX1_621",
+                        "VAN_EX1_591", "VAN_EX1_091", "VAN_CS2_182", "VAN_CS2_179", "VAN_EX1_556", "VAN_CS2_117", "VAN_EX1_624", "VAN_EX1_339" });
+            default: throw new InvalidOperationException("Missing Classic loaner for " + starter.Hero);
+        }
+    }
+
+    public static IReadOnlyList<LocalDeck> ClassicStarters => ClassicCompatibility.Enabled
+        ? classicLoaners ?? classicStarters.Value : Array.Empty<LocalDeck>();
+    private static readonly Lazy<LocalDeck[]> classicStarters = new Lazy<LocalDeck[]>(() =>
+        ClassicCards.Value.Length == 0 ? Array.Empty<LocalDeck>() : ClassicHeroes.Select(hero => {
+            var cls = HeroClass(hero);
+            var basics = ClassicCards.Value.Where(c => c.Rarity == SabberStoneCore.Enums.Rarity.FREE && IsAllowedInDeck(c, cls))
+                .OrderBy(c => c.Cost).ThenBy(c => c.Id, StringComparer.Ordinal).ToArray();
+            var classCards = basics.Where(c => c.Class == cls).Take(8).ToList();
+            var neutral = basics.Where(c => c.Class != cls && c.Cost >= 2).ToArray();
+            int slots = 15 - classCards.Count;
+            for (int i = 0; i < slots; i++) classCards.Add(neutral[i * neutral.Length / slots]);
+            string name = "Classic " + LocalCoreProgression.ClassName(hero);
+            return new LocalDeck("classic-" + cls.ToString().ToLowerInvariant(), name, hero, name, "Classic starter",
+                DeckStyle.Value, classCards.Select(c => c.Id).ToArray(), classic: true);
+        }).ToArray());
+
+    internal static LocalDeck ClassicDraft(string name, string hero, string[] ids, IEnumerable<LocalSideboard> boards, bool complete, bool stored = false)
+    {
+        if (boards != null && boards.Any()) throw new InvalidOperationException("Classic decks do not have sideboards.");
+        if (!stored && ClassicStarters.Count == 0) throw new InvalidOperationException("Classic is unavailable on this client.");
+        return CreateCustom(name, hero, ids, ClassicHeroes, stored ? (IEnumerable<string>)ClassicLedger.Value.Keys : classicIds.Value, complete, classic: true);
+    }
 
     private static bool IsImplementedPlayerHero(string id)
     {
@@ -205,6 +425,12 @@ public static class LocalDecks
                 "TIME_601", "TIME_603", "TIME_605", "TLC_826", "DINO_410", "FIR_958", "BE_994", "CATA_111",
                 "CATA_720", "END_035" }).ToArray();
     public const string TestRushSilenceId = "test-rush-silence", TestShowcaseId = "test-showcase-deathknight";
+    internal static readonly LocalDeck[] ClassicProofDecks = string.IsNullOrEmpty(Environment.GetEnvironmentVariable("SOLOSTONE_CLASSIC_MATCH_CACHE"))
+        ? Array.Empty<LocalDeck>() : new[] { new LocalDeck(ClassicProofId, "Classic Druid", "HERO_06", "Classic Druid",
+            "Fixed Classic match verification deck.", DeckStyle.Value, new[] {
+                "VAN_CS2_118", "VAN_CS2_119", "VAN_CS2_120", "VAN_CS2_121", "VAN_CS2_125",
+                "VAN_CS2_131", "VAN_CS2_168", "VAN_CS2_171", "VAN_CS2_172", "VAN_CS2_179",
+                "VAN_CS2_182", "VAN_CS2_200", "VAN_CS2_201", "VAN_CS2_231", "VAN_EX1_571" }, classic: true) };
     public static readonly IReadOnlyList<LocalDeck> TestLoaners = new[] {
         new LocalDeck(TestDecisionsId, "TEST: decision paths", "HERO_08", "Test opponent: Cenarius",
             "Test loaner for live qualification of Discover, Trade and prompts. Not a starter deck.", DeckStyle.Value,
@@ -862,7 +1088,7 @@ public static class LocalDecks
             new[] { "TIME_890", "TIME_890t", "TIME_890t2", "JAIL_430" })
     }.Select(deck => deck.CardIds.Any(WaitingForCatalog)
         ? new LocalDeck(deck.Id, deck.Name, deck.Hero, deck.Opponent, deck.Strategy, deck.Style, new string[0],
-            deck.CardIds.Select(id => WaitingForCatalog(id) ? "CATA_612" : id).ToArray(), deck.Source) : deck).ToArray();
+            deck.CardIds.Select(id => WaitingForCatalog(id) ? "CATA_612" : id).ToArray(), deck.Source) : deck).Concat(ClassicProofDecks).ToArray();
     // Keep stable loaner identities and other seats while early-admission cards await the installed catalog.
     private static bool WaitingForCatalog(string id) => (id == "BE_036" || id.StartsWith("BE_EVENT_", StringComparison.Ordinal))
         && !LocalCardCatalog.InActiveMeta(Cards.FromId(id));
@@ -1001,7 +1227,7 @@ public static class LocalDecks
     public static readonly IReadOnlyList<LocalDeck> TestOpponents = new LocalDeck[0];
 #endif
     // Source-engine player defaults are separate from historical showcase/test and AI population catalogs.
-    // Core starter loans (2026-10-28 #57): one deck per class, the normal player tray. Loans never grant cards. #87 (owner
+    // Core starter loans (2026-10-28 #57): one deck per class. Only a confirmed claim grants cards. #87 (owner
     // 2026-11-15) rebuilt them from a Core backbone (18+ of 30) plus current-set commons and rares (no expansion epic
     // or legendary),
     // measured in sim well above the old Core-only lists (numbers in the #87 pull request). Order is the tray order
@@ -1130,6 +1356,8 @@ public static class LocalDecks
     public static LocalDeck OpponentFor(string selected, IEnumerable<string> history)
     {
 #if ENGINE_SOURCE
+        if (selected == ClassicProofId) return Get(selected);
+        if (ClassicStarters.Any(d => d.Id == selected)) return ClassicStarters.First(d => d.Id != selected);
         if (PlayerStarterDecks.Any(deck => deck.Id == selected)
             || TestLoaners.Any(deck => deck.Id == selected && deck.Id.StartsWith("showcase-", StringComparison.Ordinal)))
         {
@@ -1182,9 +1410,9 @@ public static class LocalDecks
     // Arena (#6): the drafted deck of the run being played, served by its "arena:<run id>" key until the next Arena match replaces it.
     // It is a run-scoped snapshot, never a library, loaner or saved deck, so no ownership or copy-limit rule applies to it.
     internal static LocalDeck ArenaDeck;
-    internal static LocalDeck ArenaDeckFor(string deckKey, string hero, IEnumerable<string> cardIds) => new LocalDeck(deckKey,
-        "Arena Deck", hero, "Arena opponent", "Arena drafted deck", DeckStyle.Value, new string[0], cardIds.ToArray());
-    public static LocalDeck Get(string id) => ArenaDeck != null && ArenaDeck.Id == id ? ArenaDeck : All.Concat(TestLoaners).Concat(TestOpponents).Concat(PlayerStarterDecks).Concat(NpcDecks).SingleOrDefault(d => d.Id == id)
+    internal static LocalDeck ArenaDeckFor(string deckKey, string hero, IEnumerable<string> cardIds, bool classic = false) => new LocalDeck(deckKey,
+        "Arena Deck", hero, "Arena opponent", "Arena drafted deck", DeckStyle.Value, new string[0], cardIds.ToArray(), classic: classic, drafted: true);
+    public static LocalDeck Get(string id) => ArenaDeck != null && ArenaDeck.Id == id ? ArenaDeck : ClassicStarters.Concat(All).Concat(TestLoaners).Concat(TestOpponents).Concat(PlayerStarterDecks).Concat(NpcDecks).SingleOrDefault(d => d.Id == id)
         ?? External(id) ?? throw new InvalidOperationException("Unknown local deck: " + id);
     // Stable identity wins; catalogue order retains ownership of ambiguous legacy display-name aliases.
     internal static LocalDeck Resolve(IEnumerable<LocalDeck> decks, string key)
@@ -1247,7 +1475,7 @@ public static class LocalDecks
         CreateCustom(name, hero, ids, heroes, knownCards.Select(card => card.Id), requireComplete);
 
     private static LocalDeck CreateCustom(string name, string hero, IEnumerable<string> ids,
-        IEnumerable<string> heroes, IEnumerable<string> knownIds, bool requireComplete, bool allowStoredCopyOverflow = false)
+        IEnumerable<string> heroes, IEnumerable<string> knownIds, bool requireComplete, bool allowStoredCopyOverflow = false, bool classic = false, bool wild = false)
     {
         if (!ValidDeckName(name))
             throw new ArgumentException("Deck name must contain 1 to 32 visible characters.");
@@ -1259,7 +1487,7 @@ public static class LocalDecks
             throw new InvalidOperationException("Unsupported local hero.");
         ValidateFabled(cardIds);
         var known = knownIds as HashSet<string> ?? new HashSet<string>(knownIds, StringComparer.Ordinal);
-        var cards = cardIds.Select(id => known.Contains(id) ? Cards.FromId(id) : null).ToArray();
+        var cards = cardIds.Select(id => known.Contains(id) ? (classic ? StoredCard(id) : Cards.FromId(id)) : null).ToArray();
         if (cards.Any(card => card == null)) throw new InvalidOperationException("Unknown local card.");
         var selectedClass = HeroClass(hero);
         if (cards.Any(card => !IsAllowedInDeck(card, selectedClass)))
@@ -1267,9 +1495,9 @@ public static class LocalDecks
         ValidateRunes(cards, selectedClass);
         if (cards.GroupBy(card => card.Id).Any(group => group.Count() > (group.First().Rarity == SabberStoneCore.Enums.Rarity.LEGENDARY ? 1 : 2)))
             throw new InvalidOperationException("Deck exceeds the playable copy limit.");
-        if (!allowStoredCopyOverflow && !LocalCardCatalog.WithinCopyLimits(cardIds))
+        if (!classic && !allowStoredCopyOverflow && !LocalCardCatalog.WithinCopyLimits(cardIds))
             throw new InvalidOperationException("Deck exceeds the playable copy limit across printings.");
-        return new LocalDeck(name, hero, cardIds);
+        return new LocalDeck(name, hero, cardIds, classic, wild);
     }
 
     // The vendor enum lacks Demon Hunter; stored heroes need no loaded definition.

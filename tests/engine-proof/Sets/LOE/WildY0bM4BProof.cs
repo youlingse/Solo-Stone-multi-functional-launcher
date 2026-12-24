@@ -38,8 +38,9 @@ internal static class WildY0bM4BProof
         WildSetsProof.Held("LOE_111", "held: generated-shuffle FX scope", ExcavatedEvil);
         WildSetsProof.Case("LOE_113", EveryfinIsAwesome);
         WildSetsProof.Held("LOE_116", "held: FX-MISSING live (play)", ReliquarySeeker);
-        WildSetsProof.Held("LOE_118", "apply hero damage multipliers after damage redirection", CursedBlade);
-        WildSetsProof.Held("LOE_119", "run proof covers damage redirection and Armor; the last assertion requires Cursed Blade's held multiplier", AnimatedArmor);
+        WildSetsProof.Case("LOE_118", CursedBlade);
+        // Animated Armor is registered by LegacyWildCards, outside the legacy Case inventory.
+        Fixture(1, g => AnimatedArmor(g, g.Player1, "LOE_119"));
         // HELD: the client stores SPELLPOWER 1 for this Spell Damage +2 card, so its identity row would break the effect.
         // Proof kept, not registered; it runs against the base card, which still carries +2.
         Held("LOE_051", "export tag 192 = 1 for Spell Damage +2 (generator fix pending)", JungleMoonkin);
@@ -209,7 +210,8 @@ internal static class WildY0bM4BProof
         Ok(p.BoardZone.Count == 1, "playing it summons nothing (no battlecry): board " + string.Join(",", p.BoardZone.OfType<Minion>().Select(m => m.Card.Id)));
         Resume(g, next => {
             var r = (Minion)next.IdEntityDic[raptor.Id]; Kill(next, r);
-            Ok(next.Player1.BoardZone.Count == 1 && next.Player1.BoardZone[0].Cost == 1, "clone: the Deathrattle still summons a 1-Cost minion");
+            Ok(next.Player1.BoardZone.Count == 1 && next.Player1.BoardZone[0].Card.Cost == 1,
+                "clone: the Deathrattle still summons a 1-Cost minion: " + string.Join(",", next.Player1.BoardZone.Select(m => m.Card.Id + "/cost=" + m.Cost + "/cardCost=" + m.Card.Cost)));
         });
         var friend = Summon(p, "CS2_182");
         Kill(g, raptor);
@@ -1215,9 +1217,9 @@ internal static class WildY0bM4BProof
         Steal(g, p, theirs);
         p.Hero.Damage = 0; Hit(g, p, p.Hero);
         Ok(p.Hero.Damage == 1, "a stolen Animated Armor protects the thief");
-        // Animated Armor caps the proposed damage before Cursed Blade doubles the result.
+        // Animated Armor caps the doubled hit from Cursed Blade.
         p.Hero.Damage = 0; Play(g, p, "LOE_118");
         Hit(g, p, p.Hero);
-        Ok(p.Hero.Damage == 2, "Cursed Blade doubles the capped amount: " + p.Hero.Damage);
+        Ok(p.Hero.Damage == 1, "Animated Armor caps the doubled amount: " + p.Hero.Damage);
     }
 }

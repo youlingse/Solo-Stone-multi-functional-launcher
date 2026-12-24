@@ -37,7 +37,8 @@ namespace SabberStoneCore.Actions
                 if (heroPower == c.SecondaryHeroPower && (!heroPower.IsPlayable || !heroPower.IsValidPlayTarget(target))) return false;
 				Game game = c.Game;
 
-				if (heroPower.IsPassiveHeroPower || ImbueRules.IsPassivePower(heroPower.Card)) return false;
+				if (heroPower.IsPassiveHeroPower || ImbueRules.IsPassivePower(heroPower.Card) || !heroPower.TemporalLoopAvailable)
+					return false;
 
 				if (!skipPrePhase)
 					if (!heroPower.IsPlayable || !heroPower.IsValidPlayTarget(target))
@@ -61,7 +62,8 @@ namespace SabberStoneCore.Actions
 
 				// play block
 				if (game.History)
-					game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.PLAY, heroPower.Id, "", 0, target?.Id ?? 0));
+					game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.PLAY, heroPower.Id, "",
+						heroPower.ChooseOne && chooseOne > 0 && !UsesChooseBoth(heroPower) ? chooseOne - 1 : 0, target?.Id ?? 0));
 
 				game.Log(LogLevel.INFO, BlockType.ACTION, "HeroPowerBlock", !game.Logging? "":$"Play HeroPower {heroPower}[{heroPower.Card.Id}]{(target != null ? $" targeting {target}" : "")}.");
 
@@ -76,10 +78,7 @@ namespace SabberStoneCore.Actions
 				RepeatRules.BeginHeroPowerEffect(c);
 				try
 				{
-					var blade = BasicHeroPowerRules.EquippedPoisonedBlade(c);
-					heroPower.ActivateTask(PowerActivation.POWER, target, chooseOne);
-					game.ProcessTasks();
-					BasicHeroPowerRules.ApplyPoisonedBlade(game, c, heroPower, blade);
+                    BasicHeroPowerRules.ActivateEffect(heroPower, target, chooseOne, BasicHeroPowerRules.Activation(heroPower));
 				}
 				finally { RepeatRules.EndHeroPowerEffect(c); }
 				game.TaskQueue.EndEvent();
@@ -89,18 +88,7 @@ namespace SabberStoneCore.Actions
 				if (game.History)
 					game.PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
 
-				heroPower.IsExhausted = true;
-				c.HeroPowerActivationsThisTurn++;
-				c.NumTimesHeroPowerUsedThisGame++;
-
-				game.TaskQueue.StartEvent();
-				game.TriggerManager.OnInspireTrigger(heroPower);
-				game.ProcessTasks();
-				game.TaskQueue.EndEvent();
-
-				game.DeathProcessingAndAuraUpdate();
-				BasicHeroPowerRules.AfterUse(heroPower);
-                game.CurrentEventData = null;
+                BasicHeroPowerRules.FinishActivation(heroPower);
 				return true;
 			}
 	}

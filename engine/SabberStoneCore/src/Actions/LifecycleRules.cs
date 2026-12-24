@@ -14,7 +14,7 @@ namespace SabberStoneCore.Actions
         // Part of HealingRules' filtered range. Survives Silence, resets with the residence.
         internal const GameTag RecruitAppliedPlayer1 = (GameTag)31287;
         internal const GameTag RecruitAppliedPlayer2 = (GameTag)31289;
-        public static bool RetainActor(Card card) => card.Id == "BE_143t2e" || card.Id == "MEND_801e2" || card.Id == "CAP_800e";
+        public static bool RetainActor(Card card) => card.Id is "BE_143t2e" or "MEND_801e2" or "CAP_800e" or "GIL_614e1";
         public static int RecruitHealth(Controller owner) => 1 + (owner.AppliedEnchantments?.Count(e => e.Card.Id == "MEND_801e") ?? 0);
         internal static bool IsRecruit(IPlayable card) => card.Card.Id == "CS2_101t" || card.Card[(GameTag)3444] != 0;
 
@@ -49,6 +49,9 @@ namespace SabberStoneCore.Actions
         }
 
         internal const GameTag DeathContinuationTarget = (GameTag)31288;
+        // High bit on DeathContinuationTarget encodes Commander Rhyssa's repeat while keeping the tag strictly positive
+        // (Entity's tag indexer clamps negative values to 0).
+        internal const int DeathContinuationRepeatFlag = 1 << 20;
 
         // Death triggers reserve their subject; execute only after the complete death phase drains.
         internal static bool ContinueDeaths(Game game)
@@ -61,14 +64,18 @@ namespace SabberStoneCore.Actions
             if (pending == null) return false;
             foreach (var secret in pending)
             {
-                int targetId = secret[DeathContinuationTarget];
+                int raw = secret[DeathContinuationTarget];
                 secret[DeathContinuationTarget] = 0;
+                int resurrections = (raw & DeathContinuationRepeatFlag) != 0 ? 2 : 1;
+                int targetId = raw & ~DeathContinuationRepeatFlag;
                 var owner = secret.Controller;
                 if (game.History) game.PowerHistory.Add(PowerHistoryBuilder.BlockStart(BlockType.TRIGGER, secret.Id, "", 0, 0));
                 secret[GameTag.REVEALED] = 1;
                 owner.GraveyardZone.Add(owner.SecretZone.Remove(secret));
-                if (!owner.BoardZone.IsFull && game.IdEntityDic.TryGetValue(targetId, out var target) && target is Minion dead)
-                    Generic.Copy(owner, secret, dead, Zone.PLAY, deathrattle: true);
+                if (game.IdEntityDic.TryGetValue(targetId, out var target) && target is Minion dead)
+                    for (int i = 0; i < resurrections && !owner.BoardZone.IsFull; i++)
+                        Generic.Copy(owner, secret, dead, Zone.PLAY, deathrattle: true,
+                            resummonHeraldFactor: HeraldRules.LatestDeathFactor(dead));
                 if (game.History) game.PowerHistory.Add(PowerHistoryBuilder.BlockEnd());
             }
             return true;

@@ -47,8 +47,12 @@
   <ItemGroup>
     <EmbeddedResource Include="resources\Data\OfflinePoolCatalog.xml" LogicalName="SabberStoneCore.Resources.OfflinePoolCatalog.xml" />
     <EmbeddedResource Include="resources\Data\LegacyGenerationV1.xml" LogicalName="SabberStoneCore.Resources.LegacyGenerationV1.xml" />
+    <EmbeddedResource Include="..\..\data\packs\wild-eligibility-v1.json" LogicalName="SabberStoneCore.Resources.WildEligibilityV1.json" />
+    <EmbeddedResource Include="../../data/adventure/heist-pools.txt" LogicalName="SoloStone.Heist.pools.txt" />
+    <EmbeddedResource Include="../../data/adventure/heist/*.json" LogicalName="SoloStone.Heist.%(Filename)%(Extension)" />
     <!-- CardDefs.xml and ClientOverlay.xml stay private inputs of tools/gen_card_facts.py; never embed them. -->
     <EmbeddedResource Include="..\..\facts\violet-hold-2026-09.json" LogicalName="SabberStoneCore.Resources.Facts.violet-hold-2026-09.json" />
+    <InternalsVisibleTo Include="ClassicCards" />
     <InternalsVisibleTo Include="EngineProof" />
     <InternalsVisibleTo Include="HsSim" />
     <!-- For the AI tuning harness (sim/AiHarness), which is not in this repository yet; it will be published. -->
@@ -56,6 +60,15 @@
     <InternalsVisibleTo Include="TransportInvariants" />
     <EmbeddedResource Include="resources\Data\PlayErrors.xml">
       <LogicalName>SabberStoneCore.Resources.PlayErrors.xml</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="resources\Data\SubSpellRecipes.tsv">
+      <LogicalName>SabberStoneCore.Resources.SubSpellRecipes.tsv</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="resources\Data\TriggerEffectSlots.tsv">
+      <LogicalName>SabberStoneCore.Resources.TriggerEffectSlots.tsv</LogicalName>
+    </EmbeddedResource>
+    <EmbeddedResource Include="resources\Data\SelectSpells.tsv">
+      <LogicalName>SabberStoneCore.Resources.SelectSpells.tsv</LogicalName>
     </EmbeddedResource>
   </ItemGroup>
   <ItemGroup>

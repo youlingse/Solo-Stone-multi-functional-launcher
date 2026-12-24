@@ -32,11 +32,11 @@ internal static class PoolCacheIsolationProof
     }
 
     private static Game NewGame(Setting setting, CardClass p1, CardClass p2, int seed,
-        IEnumerable<Card> p2Deck = null)
+        IEnumerable<Card> p2Deck = null, GenerationFormat generationFormat = GenerationFormat.Standard)
     {
         var game = new Game(new GameConfig {
             RandomSeed = seed, StartPlayer = 1, Shuffle = false, SkipMulligan = true,
-            Logging = false, History = true, FormatType = setting.Format, UnversionedRandomPoolReplay = setting.Legacy,
+            Logging = false, History = true, FormatType = setting.Format, PoolFormat = generationFormat, UnversionedRandomPoolReplay = setting.Legacy,
             Player1HeroClass = p1, Player2HeroClass = p2,
             Player1Deck = Enumerable.Repeat(Cards.FromId("CS2_179"), 30).ToList(),
             Player2Deck = (p2Deck ?? Enumerable.Repeat(Cards.FromId("CS2_179"), 30)).ToList()
@@ -63,7 +63,7 @@ internal static class PoolCacheIsolationProof
     // Exact oracle: the same RNG cursor applied to the pool this game must use. Pools must differ
     // between the settings, so a pool left over from the other game cannot match by accident.
     private static void Exact(string name, Func<Setting, Card[][]> pool,
-        Func<Game, Card[]> run, Func<Card[][], Util.DeepCloneableRandom, Card[]> sample,
+        Func<Game, Card[]> run, Func<Card[][], Util.DeepCloneableRandom, Setting, Card[]> sample,
         CardClass cls = CardClass.MAGE, Setting[] settings = null)
     {
         settings ??= Settings;
@@ -77,7 +77,7 @@ internal static class PoolCacheIsolationProof
         {
             var game = NewGame(setting, cls, CardClass.WARRIOR, seed);
             var rng = game.Random.Clone();
-            string expected = Ids(sample(pool(setting), rng));
+            string expected = Ids(sample(pool(setting), rng, setting));
             string actual = Ids(run(game));
             Check(actual == expected, $"{name} {setting.Name} after {order[0].Name} seed={seed}: {actual} != {expected}");
             _cases++;
@@ -86,7 +86,7 @@ internal static class PoolCacheIsolationProof
 
     // Class-disjoint oracle: every result must come from this game's class pool, never the other's.
     private static void ByClass(string name, CardClass a, CardClass b, Func<Game, Card[]> run,
-        Func<Game, HashSet<Card>> pool, Func<Card, bool> classCard)
+        Func<Game, IEnumerable<Card>> pool, Func<Card, bool> classCard)
     {
         foreach (var setting in Settings)
         foreach (var order in new[] { new[] { a, b }, new[] { b, a } })
@@ -97,9 +97,10 @@ internal static class PoolCacheIsolationProof
             {
                 var game = NewGame(setting, cls, cls == a ? b : a, seed);
                 var offered = run(game);
-                var allowed = pool(game);
-                Check(offered.Length > 0 && offered.All(allowed.Contains),
-                    $"{name} {setting.Name} {cls} after {order[0]} seed={seed}: {Ids(offered.Where(c => !allowed.Contains(c)))} outside own pool");
+                // Historical replays can receive a different printing of the same pool identity.
+                var allowed = pool(game).Select(card => card.Id).ToHashSet(StringComparer.Ordinal);
+                Check(offered.Length > 0 && offered.All(card => allowed.Contains(card.Id)),
+                    $"{name} {setting.Name} {cls} after {order[0]} seed={seed}: {Ids(offered.Where(card => !allowed.Contains(card.Id)))} outside own pool");
                 classHits += offered.Count(classCard);
                 _cases++;
             }
@@ -121,7 +122,8 @@ internal static class PoolCacheIsolationProof
             "typed/criteria Discover, RandomCard, RandomMinion, CastRandomSpell, Glimmerroot and both Build-A-Beast paths use their own game's pool; mixed-key secrets match serial pools");
     }
 
-    // GetFilter: [non-class, class-without-quests] from the game's class pool.
+    // GetFilter: a legacy pool offers [non-class, class-without-quests]; a modern pool offers one flat
+    // identity-deduplicated bucket (class and neutral weigh the same, #707).
     private static Card[][] FilterSets(Setting setting, CardClass cls, Func<Card, bool> filter)
     {
         var pool = PoolOf(setting);
@@ -134,8 +136,8 @@ internal static class PoolCacheIsolationProof
             };
         }
         return new[] {
-            pool.NonClass(cls).Where(filter).ToArray(),
-            pool.ClassOnly(cls).Where(p => !p.IsQuest && filter(p)).ToArray()
+            CardIdentity.Distinct(pool.NonClass(cls).Where(filter)
+                .Concat(pool.ClassOnly(cls).Where(filter)).ToArray())
         };
     }
 
@@ -146,15 +148,15 @@ internal static class PoolCacheIsolationProof
             (DiscoverType.BATTLECRY, p => p[GameTag.BATTLECRY] == 1 && p.Type == CardType.MINION),
             (DiscoverType.DRAGON, p => p.IsRace(Race.DRAGON)) })
             ByClass("Discover " + type, CardClass.MAGE, CardClass.WARRIOR, g => Offer(g, new DiscoverTask(type)),
-                g => FilterSetsOf(g, g.Player1.BaseClass, filter).SelectMany(s => s).ToHashSet(),
+                g => FilterSetsOf(g, g.Player1.BaseClass, filter).SelectMany(s => s),
                 c => c.Class != CardClass.NEUTRAL);
         Exact("Discover SPELL", s => FilterSets(s, CardClass.MAGE, p => p.Type == CardType.SPELL),
-            g => Offer(g, new DiscoverTask(DiscoverType.SPELL)), (sets, rng) => DiscoverTask.GetChoices(sets, 3, rng));
+            g => Offer(g, new DiscoverTask(DiscoverType.SPELL)), (sets, rng, s) => DiscoverTask.GetChoices(sets, 3, rng, !s.Legacy));
         Exact("Discover WEAPON_ANOTHERCLASS",
             // A reprint is the same card in a pinned match pool (#225); a legacy pool keeps its frozen draws.
             s => new[] { new Func<Card[], Card[]>(a => s.Legacy ? a : CardIdentity.Distinct(a))(PoolOf(s, hero: CardClass.ROGUE).All.Where(p => p.Type == CardType.WEAPON && (s.Legacy ? p.Class != CardClass.ROGUE : !PoolOf(s, hero: CardClass.ROGUE).InClass(p, CardClass.ROGUE))).ToArray()) },
             g => Offer(g, new DiscoverTask(DiscoverType.WEAPON_ANOTHERCLASS)),
-            (sets, rng) => DiscoverTask.GetChoices(new[] { sets[0].Distinct().ToArray() }, 3, rng), CardClass.ROGUE);
+            (sets, rng, s) => DiscoverTask.GetChoices(new[] { sets[0].Distinct().ToArray() }, 3, rng, !s.Legacy), CardClass.ROGUE);
     }
 
     // The per-game form of FilterSets, from the game's own pool.
@@ -166,13 +168,18 @@ internal static class PoolCacheIsolationProof
             var cards = pool.ClassAndNeutral(cls);
             return new[] { cards.Where(p => p.Class != cls && filter(p)).ToArray(), cards.Where(p => p.Class == cls && !p.IsQuest && filter(p)).ToArray() };
         }
-        return new[] { pool.NonClass(cls).Where(filter).ToArray(), pool.ClassOnly(cls).Where(p => !p.IsQuest && filter(p)).ToArray() };
+        return new[] {
+            CardIdentity.Distinct(pool.NonClass(cls).Where(filter)
+                .Concat(pool.ClassOnly(cls).Where(filter)).ToArray())
+        };
     }
 
     private static Card[][] Split(Setting setting, Func<Card, bool> filter)
     {
         var pool = PoolOf(setting);
         var cards = pool.ClassAndNeutral(CardClass.MAGE).Where(filter).ToArray();
+        if (!setting.Legacy)
+            return new[] { CardIdentity.Distinct(cards).ToArray() };
         return new[] { cards.Where(p => !(setting.Legacy ? p.Class == CardClass.MAGE : pool.InClass(p, CardClass.MAGE))).ToArray(),
             cards.Where(p => setting.Legacy ? p.Class == CardClass.MAGE : pool.InClass(p, CardClass.MAGE)).ToArray() };
     }
@@ -180,7 +187,7 @@ internal static class PoolCacheIsolationProof
     private static void CriteriaDiscover()
     {
         Exact("Discover criteria MINION", s => Split(s, p => p.Type == CardType.MINION),
-            g => Offer(g, new DiscoverTask(CardType.MINION)), (sets, rng) => DiscoverTask.GetChoices(sets, 3, rng));
+            g => Offer(g, new DiscoverTask(CardType.MINION)), (sets, rng, s) => DiscoverTask.GetChoices(sets, 3, rng, !s.Legacy));
         // Each order starts with a cold criteria cache, including when this proof follows other tests.
         foreach (int first in new[] { 3, 1 })
         {
@@ -216,7 +223,7 @@ internal static class PoolCacheIsolationProof
         {
             var game = NewGame(setting, CardClass.MAGE, CardClass.WARRIOR, seed);
             var sets = Split(setting, c => c.Type == CardType.SPELL && c.Cost <= max);
-            string expected = Ids(DiscoverTask.GetChoices(sets, 3, game.Random.Clone()));
+            string expected = Ids(DiscoverTask.GetChoices(sets, 3, game.Random.Clone(), !setting.Legacy));
             var offered = Offer(game, new DiscoverTask(CardType.SPELL, tagValueCriteria: (GameTag.COST, RelaSign.LEQ, max), repeat: 2));
             var actualSets = (Card[][])cardSets.GetValue(game.Player1.Choice.NextChoice);
             Check(actualSets.Length == sets.Length && actualSets.Zip(sets).All(pair => pair.First.SequenceEqual(pair.Second)),
@@ -229,6 +236,16 @@ internal static class PoolCacheIsolationProof
 
     private static void ConcurrentSecrets()
     {
+        // Wild generation currently falls back to the pinned Standard policy.
+        var wild = NewGame(PinnedOld, CardClass.MAGE, CardClass.WARRIOR, 1, generationFormat: GenerationFormat.Wild);
+        var mageSecrets = Cards.RandomPool(wild, PoolDestination.Other).Secrets(CardClass.MAGE);
+        var keysmith = Entity.FromCard(wild.Player1, Cards.FromId("GIL_116"));
+        var choices = Offer(wild, SpecificTask.ArcaneKeysmith, keysmith);
+        Check(choices.Length > 0 && choices.All(mageSecrets.Contains), "Wild Keysmith offers come from the pinned manifest");
+        SpecificTask.PutRandomSecret(CardClass.MAGE).Process(wild, wild.Player1, keysmith, null, new TaskStack());
+        Check(wild.Player1.SecretZone.Count == 1 && mageSecrets.Contains(wild.Player1.SecretZone.Single().Card),
+            "Wild Secret placement comes from the pinned manifest");
+
         // Exercise the shared helper used by both Arcane Keysmith and CastRandomSecret, without casting effects.
         // The frozen memo (legacy records) is keyed by format and class; the match pool keeps its own per manifest.
         var getSecrets = typeof(SpecificTask).GetMethod("GetFormatTypeClassSecrets", BindingFlags.Static | BindingFlags.NonPublic)
@@ -315,7 +332,7 @@ internal static class PoolCacheIsolationProof
                 return Generated(g, new RandomCardTask(CardType.SPELL, CardClass.MAGE), s)
                     .Concat(Generated(g, new RandomCardTask(CardType.MINION, CardClass.MAGE), s)).ToArray();
             },
-            (sets, rng) => new[] { sets[0].Choose(rng), sets[1].Choose(rng) });
+            (sets, rng, s) => new[] { sets[0].Choose(rng), sets[1].Choose(rng) });
     }
 
     private static void RandomMinions()
@@ -324,7 +341,7 @@ internal static class PoolCacheIsolationProof
         ByClass("RandomMinion class legendary", CardClass.MAGE, CardClass.WARRIOR,
             g => Generated(g, new RandomMinionTask(GameTag.RARITY, (int)Rarity.LEGENDARY, classAndMultiOnlyFlag: true),
                 Entity.FromCard(g.Player1, Cards.FromId("KAR_096"))),
-            g => Cards.RandomPool(g, PoolDestination.Summon).ClassAndNeutral(g.Player1.HeroClass).Where(c => c.Type == CardType.MINION && c.Rarity == Rarity.LEGENDARY).ToHashSet(),
+            g => Cards.RandomPool(g, PoolDestination.Summon).ClassAndNeutral(g.Player1.HeroClass).Where(c => c.Type == CardType.MINION && c.Rarity == Rarity.LEGENDARY),
             c => c.Class != CardClass.NEUTRAL);
         // Jeweled Macaw-style race pool from one source in every setting. A summon never rolls its own source.
         var macaw = Cards.FromId("CORE_UNG_912");
@@ -333,7 +350,7 @@ internal static class PoolCacheIsolationProof
                 .Where(p => p.Type == CardType.MINION && (s.Legacy ? p.IsRaceForLegacyRandomPool(Race.BEAST) : p.IsRace(Race.BEAST) && p.AssetId != macaw.AssetId)).ToArray() }; },
             g => Generated(g, new RandomMinionTask(GameTag.CARDRACE, (int)Race.BEAST),
                 Entity.FromCard(g.Player1, macaw)),
-            (sets, rng) => new[] { sets[0].Choose(rng) });
+            (sets, rng, s) => new[] { sets[0].Choose(rng) });
     }
 
     private static void RandomSpells()
@@ -356,7 +373,7 @@ internal static class PoolCacheIsolationProof
                 }
                 return cast.ToArray();
             },
-            (sets, rng) => {
+            (sets, rng, s) => {
                 var cast = new List<Card>();
                 for (int i = 0; i < 2; i++)
                 {
@@ -414,7 +431,7 @@ internal static class PoolCacheIsolationProof
             task.Process(game, player, Entity.FromCard(player, Cards.FromId("ICC_828p")), null, new TaskStack());
             return player.Choice.Choices.Concat(player.Choice.NextChoice.Choices).Select(id => game.IdEntityDic[id].Card).ToArray();
         }
-        Card[] Sample(Card[][] sets, Util.DeepCloneableRandom rng) => sets[0].ChooseNElements(3, rng).Concat(sets[1].ChooseNElements(3, rng)).ToArray();
+        Card[] Sample(Card[][] sets, Util.DeepCloneableRandom rng, Setting s) => sets[0].ChooseNElements(3, rng).Concat(sets[1].ChooseNElements(3, rng)).ToArray();
         var formats = new[] { LegacyStandard, Installed };
         Exact("Build-A-Beast legacy", PoolsOf(true), g => Offers(g, SpecificTask.BuildABeast), Sample, CardClass.HUNTER, formats);
         Exact("Build-A-Beast module", PoolsOf(true), g => Offers(g, Cards.FromId("ICC_828p").Power.PowerTask), Sample, CardClass.HUNTER, formats);

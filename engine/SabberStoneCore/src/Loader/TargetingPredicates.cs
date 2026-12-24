@@ -1,4 +1,6 @@
 ﻿using System;
+using System.Linq;
+using SabberStoneCore.Actions;
 using SabberStoneCore.Enums;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
@@ -88,9 +90,9 @@ namespace SabberStoneCore.Loader
 		}
 
 		private static readonly AvailabilityPredicate ReqMin1EnemyMinion
-			= (c, card) => c.Opponent.BoardZone.Count >= 1;
+			= (c, card) => c.Opponent.BoardZone.CountInteractable() >= 1;
 		private static readonly AvailabilityPredicate ReqMin2EnemyMinions
-			= (c, card) => c.Opponent.BoardZone.Count >= 2;
+			= (c, card) => c.Opponent.BoardZone.CountInteractable() >= 2;
 		private static readonly AvailabilityPredicate ReqMin1TotalMinion
 			= (c, card) => c.BoardZone.Count + c.Opponent.BoardZone.Count > 0;
 
@@ -105,8 +107,23 @@ namespace SabberStoneCore.Loader
 				? c.HandZone.CountOf(p => p.Card.IsRace(Race.DRAGON)) > 1
 				: c.DragonInHand;
 
+		internal static AvailabilityPredicate MinimumManaCrystals(int count)
+			=> (c, card) => Conditions.SelfCondition.HasManaCrystals(c, count);
+
+		public static readonly AvailabilityPredicate HasOverloadedMana
+			= (c, card) => c.OverloadLocked > 0 || c.OverloadOwed > 0;
+
+		public static readonly AvailabilityPredicate SteadyShotCanTarget
+			= (c, card) => c[GameTag.STEADY_SHOT_CAN_TARGET] != 0;
+
+		public static readonly TargetingPredicate ReqMinionOrEnemyHero
+			= t => t is Minion || t.Controller != t.Game.CurrentPlayer;
+
 		public static readonly AvailabilityPredicate ReqNumMinionSlots
-			= (c, card) => !c.BoardZone.IsFull;
+			= (c, card) => c.BoardZone.FreeSpace >= Math.Max(1, card.PlayRequirements[PlayReq.REQ_NUM_MINION_SLOTS]);
+
+		public static AvailabilityPredicate ReqMinimumCorpses(int value)
+			=> (c, card) => c.Game.EnableCorpses && CorpseRules.Available(c) >= value;
 
 		public static readonly AvailabilityPredicate ReqHandNotFull
 			= (c, card) => !c.HandZone.IsFull;
@@ -115,26 +132,19 @@ namespace SabberStoneCore.Loader
 			= (c, card) => c.Hero.Weapon != null;
 
 		public static readonly AvailabilityPredicate ReqFriendlyMinionDiedThisGame
-			= (c, card) => c.GraveyardZone.Any(q => q is Minion m && m.ToBeDestroyed);
+			= (c, card) => c.Game.HistoryFacts.Query.Deaths().Any(death => death.ControllerId == c.Id);
 
 		public static AvailabilityPredicate ReqFriendlyMinionOfRaceDiedThisTurn(Race race)
 		{
 			return (c, card) =>
 			{
-				int num = c.NumFriendlyMinionsThatDiedThisTurn;
-				ReadOnlySpan<IPlayable> span = c.GraveyardZone.GetSpan();
-				for (int i = span.Length - 1, k = 0; k < num; --i)
-				{
-					if (span[i].Card.Type != CardType.MINION || !span[i].ToBeDestroyed)
-						continue;
-					k++;
-					if (span[i].Card.IsRace(race))
-						return true;
-				}
-
-				return false;
+				var history = c.Game.HistoryFacts.Query;
+				return history.FriendlyDeaths(c.Id, history.ThisTurn, race).Any();
 			};
 		}
+
+		public static AvailabilityPredicate ReqFriendlyMinionsOfRaceDiedThisGame(Race race) =>
+			(c, card) => c.Game.HistoryFacts.Query.FriendlyDeaths(c.Id, race: race).Any();
 
 		public static readonly AvailabilityPredicate ReqSecretZoneCapForNonSecret
 			= (c, card) => !c.SecretZone.IsFull;
@@ -145,9 +155,9 @@ namespace SabberStoneCore.Loader
 		public static AvailabilityPredicate MinimumFriendlyMinions(int value)
 		{
 			if (value == 1)
-				return (c, card) => c.BoardZone.Count > 0;
+				return (c, card) => c.BoardZone.CountInteractable() > 0;
 			if (value == 4)
-				return (c, card) => c.BoardZone.Count >= 4;
+				return (c, card) => c.BoardZone.CountInteractable() >= 4;
 
 			throw new NotImplementedException(
 				$@"REQ_TARGET_IF_AVAILABLE_AND_MINIMUM_FRIENDLY_MINIONS = {value} is not implemented. Please Check \Loader\TargetingPredicates.cs");
@@ -210,7 +220,14 @@ namespace SabberStoneCore.Loader
 			if (count < 4)
 				return true;
 
-			int* ent = stackalloc int[4];
+			if (c.Game.FormatType == FormatType.FT_CLASSIC)
+            {
+                foreach (var id in card.Entourage)
+                    if (!System.Linq.Enumerable.Any(c.BoardZone, minion => minion.Card.IsSameCardAs(Cards.FromId(id)))) return true;
+                return false;
+            }
+
+            int* ent = stackalloc int[4];
 			ent[0] = 537;
 			ent[1] = 850;
 			ent[2] = 458;

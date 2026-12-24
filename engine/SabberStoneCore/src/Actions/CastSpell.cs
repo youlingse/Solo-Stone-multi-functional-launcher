@@ -107,7 +107,7 @@ namespace SabberStoneCore.Actions
                 if (owner.HandZone.IsFull) { spell[RetainedWaiting] = 1; owner.SetasideZone.Add(spell); }
                 else owner.HandZone.Add(spell);
             }
-            else owner.GraveyardZone.Add(spell);
+            else if (spell.Zone != owner.GraveyardZone) owner.GraveyardZone.Add(spell);
         }
 
         internal static IPlayable SpellTargetingProfile(Spell spell, int chooseOne) =>
@@ -119,19 +119,53 @@ namespace SabberStoneCore.Actions
 
         internal static void CastAutomaticSpell(Controller c, Game game, Spell spell, ICharacter target, int chooseOne,
             bool lockedTarget = false)
+        {
+            // Standalone reactivation keeps its resumable API. Nested casts must not
+            // overwrite a caller's choice (Tracking attaches a draw to the current choice).
+            var pending = c.Choice;
+            int previous = c[AutomaticDecisionTag];
+            // A standalone effect can append to a human queue (Succumb to Madness).
+            // A cast selected by a choice is itself automatic even outside a task frame.
+            bool inline = game.Resolution.Depth != 0 || previous != 0
+                || pending?.ChoiceAction is ChoiceAction.CAST or ChoiceAction.SPELL_RANDOM;
+            if (inline || pending != null) c[AutomaticDecisionTag] = 1;
+            if (inline) c.Choice = null;
+            try
             {
-                int previous = c[AutomaticDecisionTag];
-                // Standalone reactivation keeps its resumable API; effect/choice callers must finish inline.
-                if (game.Resolution.Depth != 0 || c.Choice != null) c[AutomaticDecisionTag] = 1;
-                try { ResolveSpell(c, game, spell, target, chooseOne, true, automatic: true, lockedTarget: lockedTarget); }
-                finally { c[AutomaticDecisionTag] = previous; }
+                ResolveSpell(c, game, spell, target, chooseOne, true, automatic: true,
+                    lockedTarget: lockedTarget, resolveChoices: inline);
             }
+            finally
+            {
+                if (inline) c.Choice = pending;
+                c[AutomaticDecisionTag] = previous;
+            }
+        }
+
+        // DecisionSpellTask settles its own recipe. Legacy Discover tasks leave an
+        // ordinary Choice, which must finish inside this spell's PLAY before retirement.
+        private static void ResolveAutomaticChoices(Controller c, Game game)
+        {
+            const int maxChoices = 64;
+            for (int resolved = 0; c.Choice != null; resolved++)
+            {
+                if (resolved == maxChoices)
+                    throw new InvalidOperationException("Automatic spell choice limit exceeded.");
+                var choice = c.Choice;
+                if (choice.ChoiceType != ChoiceType.GENERAL || choice.Choices.Count == 0
+                    || !ChoicePick(c, game, choice.Choices.Choose(game.Random)))
+                    throw new InvalidOperationException("Cannot resolve automatic spell choice.");
+                game.ProcessTasks();
+                if (ReferenceEquals(c.Choice, choice))
+                    throw new InvalidOperationException("Automatic spell choice did not advance.");
+            }
+        }
 
 		internal static void ResolveSpellOption(Controller c, Game game, Spell spell)
 			=> ResolveSpell(c, game, spell, null, 0, false);
 
 		private static void ResolveSpell(Controller c, Game game, Spell spell, ICharacter target, int chooseOne, bool isCast, bool automatic = false,
-            bool lockedTarget = false, bool repeat = false)
+            bool lockedTarget = false, bool repeat = false, bool resolveChoices = false)
 		{
                 if (automatic || repeat) CostRules.ClearAutomaticQualification(spell);
                 CardSets.Client.Sets.DragonSoulShattered.Reserve(spell);
@@ -169,9 +203,9 @@ namespace SabberStoneCore.Actions
                     RemoveFromZone(c, spell);
                 bool failedSecret = spell.IsSecret && (c.SecretZone.IsFull || c.SecretZone.HasSameCard(spell.Card));
                 bool failedQuest = spell.IsQuest && !QuestRules.CanInstall(c, spell.Card);
-                var targeting = SpellTargetingProfile(spell, chooseOne);
-                if ((automatic || repeat) && (failedSecret || failedQuest
-                    || automatic && !lockedTarget && targeting.Card.MustHaveTargetToPlay && !targeting.HasAnyValidPlayTargets))
+                var targeting = automatic || lockedTarget ? SpellTargetingProfile(spell, chooseOne) : spell;
+                if (failedSecret || failedQuest
+                    || automatic && !lockedTarget && targeting.Card.MustHaveTargetToPlay && !targeting.HasAnyValidPlayTargets)
                 {
                     OverloadBlock(c, spell, game.History);
                     // DECK/HAND exits already freeze a SHOW snapshot in that zone (Entity ZONE setter), the
@@ -183,8 +217,9 @@ namespace SabberStoneCore.Actions
                         reveal.Entity.Tags[GameTag.ZONE] = (int)Zone.GRAVEYARD;
                         game.PowerHistory.Add(reveal);
                     }
+                    bool newlyRetired = spell.Zone != c.SecretZone && spell.Zone != c.GraveyardZone;
                     if (spell.Zone != c.SecretZone) RetireResolvedSpell(c, spell);
-                    if (failedSecret && spell.Zone != c.SecretZone && game.History) game.PowerHistory.Add(PowerHistoryBuilder.ShowEntity(spell));
+                    if (failedSecret && newlyRetired && game.History) game.PowerHistory.Add(PowerHistoryBuilder.ShowEntity(spell));
                     historyCast?.Complete();
                     return;
                 }
@@ -206,12 +241,19 @@ namespace SabberStoneCore.Actions
 				    if (c == game.CurrentPlayer) spell.IsExhausted = true;
                     if (revealFromHiddenZone && game.History) game.PowerHistory.Add(PowerHistoryBuilder.ShowEntity(spell));
 			    }
+                else if (c.SecretZone.IsFull && SigilRules.IsSigil(spell))
+                {
+                    // Its spell body arms the delayed trigger. The paid play owns its eventual graveyard move.
+                    if (!IsTrackedSpellBody(game, spell) && spell.Zone != c.SecretZone) RetireResolvedSpell(c, spell);
+                }
 			    else
 			    {
-				    //spell.Power?.Trigger?.Activate(spell);
-				    if (spell.Power?.Trigger != null && spell.ActivatedTrigger == null)
-					    spell.Power.Trigger.Activate(spell);
-				    if (!AuraSpellRules.IsActive(spell) && !ObjectiveRules.IsActive(spell)) spell.Power?.Aura?.Activate(spell);
+                    // Auras and Objectives activate their listeners once installation secures a slot.
+                    if (!spell.IsAura && !ObjectiveRules.IsObjective(spell))
+                    {
+                        if (spell.ActivatedTrigger == null) spell.Power?.Trigger?.Activate(spell);
+                        spell.Power?.Aura?.Activate(spell);
+                    }
 
 				    if (spell.Power?.PowerTask is DecisionSpellTask decision && !IsTrackedSpellBody(game, spell))
                         game.TaskQueue.Execute(decision, c, spell, target,
@@ -239,6 +281,8 @@ namespace SabberStoneCore.Actions
 
 				    // process power tasks
 				    game.ProcessTasks();
+
+				    if (resolveChoices) ResolveAutomaticChoices(c, game);
 
 				    if (CompanionRules.IsSummoningSpell(spell.Card)) CompanionRules.SummonExtras(c, spell);
 

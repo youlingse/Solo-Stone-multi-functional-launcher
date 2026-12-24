@@ -18,6 +18,7 @@ using SabberStoneCore.Model.Zones;
 using System;
 #endif
 using System.Collections.Generic;
+using SabberStoneCore.Actions;
 using SabberStoneCore.Auras;
 using SabberStoneCore.Enchants;
 using SabberStoneCore.Conditions;
@@ -381,14 +382,8 @@ namespace SabberStoneCore.CardSets
 			cards.Add("EX1_062", new CardDef(new Power
 			{
 				Aura = new AdaptiveEffect(GameTag.ATK, EffectOperator.ADD, p =>
-				{
-					int count = 0;
-					ReadOnlySpan<Minion> span = p.Controller.BoardZone.GetSpan();
-					for (int i = 0; i < span.Length; i++)
-						if (span[i].IsRace(Race.MURLOC))
-							count++;
-					return count;
-				})
+					p.Controller.BoardZone.CountInteractable(m => m.IsRace(Race.MURLOC) && (p.Game.FormatType != FormatType.FT_CLASSIC || m != p))
+					+ (p.Game.FormatType == FormatType.FT_CLASSIC ? p.Controller.Opponent.BoardZone.CountInteractable(m => m.IsRace(Race.MURLOC)) : 0))
 			}));
 
 			// --------------------------------------- MINION - NEUTRAL
@@ -468,16 +463,13 @@ namespace SabberStoneCore.CardSets
 			// - COLLECTIONMANAGER_FILTER_MANA_EVEN = 1
 			// - START_OF_GAME = 1
 			// --------------------------------------------------------
-			cards.Add("GIL_692", new CardDef(new Power
+			cards.Add("GIL_692", new CardDef
 			{
-				Trigger = new Trigger(TriggerType.GAME_START)
-				{
-					TriggerActivation = TriggerActivation.DECK,
-					Condition = SelfCondition.HasNoOddCostInDeck,
-					SingleTask = new AddEnchantmentTask("GIL_692e", EntityType.HERO_POWER),
-					RemoveAfterTriggered = true
-				}
-			}));
+				Configure = card => StartOfGameRules.Declare(card,
+					source => source.Game.TaskQueue.Enqueue(
+						new AddEnchantmentTask("GIL_692e", EntityType.HERO_POWER), source.Controller, source, null),
+					eligible: owner => owner.DeckZone.NoOddCostCards)
+			});
 
 
 			// --------------------------------------- MINION - NEUTRAL
@@ -494,16 +486,13 @@ namespace SabberStoneCore.CardSets
 			// - COLLECTIONMANAGER_FILTER_MANA_ODD = 1
 			// - START_OF_GAME = 1
 			// --------------------------------------------------------
-			cards.Add("GIL_826", new CardDef(new Power
+			cards.Add("GIL_826", new CardDef
 			{
-				Trigger = new Trigger(TriggerType.GAME_START)
-				{
-					TriggerActivation = TriggerActivation.DECK,
-					Condition = SelfCondition.HasNoEvenCostInDeck,
-					SingleTask = SpecificTask.JusticarTrueheart,
-					RemoveAfterTriggered = true
-				}
-			}));
+				Configure = card => StartOfGameRules.Declare(card,
+					source => source.Game.TaskQueue.Enqueue(
+						SpecificTask.JusticarTrueheart, source.Controller, source, null),
+					eligible: owner => owner.DeckZone.NoEvenCostCards)
+			});
 
 
 			// --------------------------------------- MINION - NEUTRAL

@@ -274,7 +274,7 @@ internal sealed class NativeCosmeticCheck : MonoBehaviour
         // Earn-only skins never enter the Shop loader. Their Collection detail popup deliberately falls back to
         // CardDef portrait art when CollectionHeroDef.m_previewMaterial is absent.
         var preview = coin ? CoinPreview(coinRecord) : AchievementExclusiveCosmetics.ContainsHeroSkin(product.HeroSkin)
-            ? CollectionPreview(def) : ShopPreview(def);
+            ? CollectionPreview(cardId, def) : ShopPreview(def);
         while (preview.MoveNext()) yield return null;
         // Hand/play actors: what Collection's hero page and gameplay show (CardDef portrait, or m_LegendaryModel render texture).
         bool legendary = !string.IsNullOrEmpty(def.m_LegendaryModel);
@@ -289,14 +289,14 @@ internal sealed class NativeCosmeticCheck : MonoBehaviour
         foreach (var premium in def.m_AlwaysRenderGoldenPortrait
             ? new[] { TAG_PREMIUM.NORMAL, TAG_PREMIUM.GOLDEN } : new[] { TAG_PREMIUM.NORMAL })
         {
-            string texturePath = def.GetPortraitTexturePath(premium, true, out _);
+            string texturePath = def.PortraitTexturePath(premium);
             if (!string.IsNullOrWhiteSpace(texturePath))
             {
                 var preload = Asset<Texture>(texturePath, value => { });
                 while (preload.MoveNext()) yield return null;
             }
             else if (!legendary) throw new InvalidOperationException("CardDef has no " + premium + " portrait texture path and no legendary model");
-            string materialPath = def.GetPortraitMaterialPath(premium);
+            string materialPath = def.PortraitMaterialPath(premium);
             if (!string.IsNullOrWhiteSpace(materialPath))
             {
                 var preload = Asset<Material>(materialPath, value => { });
@@ -352,9 +352,10 @@ internal sealed class NativeCosmeticCheck : MonoBehaviour
     }
 
     // BaseHeroSkinInfoManager still requires this prefab/component before using the CardDef portrait fallback.
-    private IEnumerator CollectionPreview(CardDef def)
+    private IEnumerator CollectionPreview(string cardId, CardDef def)
     {
-        string path = def.m_CollectionHeroDefPath;
+        string path = string.IsNullOrWhiteSpace(def.m_CollectionHeroDefPath)
+            ? NativeUIProbe.SyntheticHeroPreviewDefPath(cardId) : def.m_CollectionHeroDefPath;
         details["previewDef"] = "CollectionHeroDef " + path;
         if (string.IsNullOrWhiteSpace(path))
             throw new InvalidOperationException("CardDef has no m_CollectionHeroDefPath");

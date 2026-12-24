@@ -43,11 +43,11 @@ internal static class NativeUIProjection
     // One native deck-contents row per (card, version), in first-seen order.
     // Exact per-copy versions go to SavePremiumDraft; Normal-only decks keep the id path, which accepts missing (ghost) copies.
     internal static void SaveNativeDraft(LocalProfile profile, long id, string name, string hero,
-        IReadOnlyList<LocalDeckCard> entries, IReadOnlyList<LocalSideboard> boards, long sortOrder, LocalDeckCosmetics cosmetics = null)
+        IReadOnlyList<LocalDeckCard> entries, IReadOnlyList<LocalSideboard> boards, long sortOrder, LocalDeckCosmetics cosmetics = null, string format = null)
     {
         if (entries.Any(card => card.Premium != 0) || boards.Any(board => board.CardEntries.Any(card => card.Premium != 0)))
-            profile.SavePremiumDraft(id, name, hero, entries, sortOrder, boards, cosmetics);
-        else profile.SaveDraft(id, name, hero, entries.Select(card => card.Id).ToArray(), sortOrder, boards, cosmetics);
+            profile.SavePremiumDraft(id, name, hero, entries, sortOrder, boards, cosmetics, format);
+        else profile.SaveDraft(id, name, hero, entries.Select(card => card.Id).ToArray(), sortOrder, boards, cosmetics, format);
     }
 
     internal static List<DeckRow> DeckRows(IEnumerable<LocalDeckCard> entries)
@@ -68,33 +68,58 @@ internal static class NativeUIProjection
     // hero card; FavoritePremium derives the version back from ownership, as native GetHeroPremium does.
     internal static void SelectHeroVersion(LocalProfile profile, string heroClass, string id, bool favorite, int premium)
     {
+        ValidateHeroVersion(profile, heroClass, id, premium);
+        // Reward Scroll Quick Equip stars the portrait and moves it to the front in one ledger write.
+        if (favorite) profile.EquipFavoriteHero(heroClass, id);
+        else profile.ToggleFavoriteHeroSkin(heroClass, id, false);
+    }
+
+    internal static void SetHeroVersionFavorite(LocalProfile profile, string heroClass, string id, bool favorite, int premium)
+    {
+        ValidateHeroVersion(profile, heroClass, id, premium);
+        profile.ToggleFavoriteHeroSkin(heroClass, id, favorite);
+    }
+
+    private static void ValidateHeroVersion(LocalProfile profile, string heroClass, string id, int premium)
+    {
         if (premium != 0 && (premium != 1 || id != heroClass || profile.OwnedCount(id, 1) == 0))
             throw new InvalidOperationException("Hero version is not owned for this class.");
-        SelectHeroSkin(profile, heroClass, id, favorite);
     }
 
-    internal static void SelectHeroSkin(LocalProfile profile, string heroClass, string id, bool favorite)
-    {
-        if (!LocalDecks.PlayerHeroes.Contains(heroClass) || (id != heroClass
-            && (!profile.OwnedHeroSkins.Contains(id) || !LocalShop.Default.IsHeroSkinForClass(heroClass, id))))
-            throw new InvalidOperationException("Hero skin is not owned for this class.");
-        if (favorite || FavoriteHero(profile, heroClass) == id)
-            profile.SetFavoriteHeroSkin(heroClass, favorite ? id : heroClass);
-    }
-
-    internal static IEnumerable<int> DisplayableSetIds(IEnumerable<int> sets) => sets.Where(LocalCardCatalog.InActiveMetaSet).Distinct();
-    // A window admission can belong to an otherwise inactive set (M.O.T.H.E.R. in BE).
-    // Expose that set only for owned, admitted grants; card admission still governs its contents.
+    // InActiveMetaSet includes historical Wild sets and excludes unreleased expansions.
+    internal static IEnumerable<int> DisplayableSetIds(IEnumerable<int> sets) =>
+        sets.Distinct().Where(set => LocalCardCatalog.InActiveMetaSet(set)
+            || (set == 1646 && LocalDecks.ClassicCards.Value.Length != 0));
+    // A window admission can belong to an otherwise inactive set (M.O.T.H.E.R. in BE). #517: exposing that set made the
+    // client treat the unreleased expansion as a displayable Standard set and list its collectible cards as unowned.
+    // An owned admitted grant instead presents under EVENT (NativeGrantOnlyCardSet), like its sibling admissions, so an
+    // unreleased meta set never becomes displayable, in any collection or crafting filter.
     internal static IEnumerable<int> DisplayableSetIds(IEnumerable<int> sets, IEnumerable<LocalCardCount> owned) =>
-        DisplayableSetIds(sets).Concat(OwnedGrantOnlyIds(owned).Select(id => (int)SabberStoneCore.Model.Cards.FromId(id).Set)).Distinct();
-    internal static IReadOnlyDictionary<string, int> CoreGrantCounts(IReadOnlyDictionary<string, int> owned,
-        Func<string, int> nativeCount)
+        DisplayableSetIds(sets.Concat(LocalDecks.ClassicCards.Value.Select(c => (int)c.Set))
+            .Concat(LocalDecks.WildCards.Value.Select(c => (int)c.Set)))
+            .Concat(OwnedGrantOnlyIds(owned).Select(id => GrantPresentationSet((int)SabberStoneCore.Model.Cards.FromId(id).Set)))
+            .Distinct();
+    // The set an owned admitted grant-only card presents under: EVENT when its own set is an unreleased meta set
+    // (where retail would place the card only once the expansion is live), otherwise its own, already displayable set.
+    internal static int GrantPresentationSet(int engineSet) =>
+        LocalCardCatalog.IsUnreleasedMetaSet(engineSet) ? NativeEventSet : engineSet;
+    // #517: the native set answer for one card: EVENT for an owned, admitted grant-only card of an unreleased meta set
+    // (M.O.T.H.E.R. in BE), null to keep the client's own answer. NativeFormatWild applies it beside the INVALID
+    // fallback. Not memoized: only unreleased-set cards reach the ownership check, and the owned-grant answer follows
+    // the profile bound before the probe activates.
+    internal static int? NativeGrantOnlyCardSet(bool active, LocalProfile profile, string cardId, int nativeSet) =>
+        active && cardId != null && nativeSet != 0 && LocalCardCatalog.IsUnreleasedMetaSet(nativeSet)
+            && AdmittedGrantOnly(cardId) && profile != null && profile.TotalOwnedCount(cardId) > 0
+            ? (int?)GrantPresentationSet(nativeSet) : null;
+    internal static IReadOnlyDictionary<string, int> MatchGrantCounts(IReadOnlyDictionary<string, int> owned,
+        Func<string, int> nativeNormal, string bonusCardId = null)
     {
         var grants = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (var card in owned.Where(pair => LocalCoreProgression.ById.ContainsKey(pair.Key)))
+        string counterpart = LocalDecks.ClassicCounterpart(bonusCardId);
+        foreach (var card in owned.Where(pair => pair.Key == bonusCardId || pair.Key == counterpart || LocalCoreProgression.ById.ContainsKey(pair.Key)))
         {
-            int count = nativeCount(card.Key);
-            if (count < 0 || count > card.Value) throw new InvalidOperationException("Native Core ownership exceeds profile.");
+            int count = nativeNormal(card.Key);
+            if (count < 0 || count > card.Value) throw new InvalidOperationException("Native reward ownership exceeds profile.");
             if (count < card.Value) grants.Add(card.Key, card.Value - count);
         }
         return grants;
@@ -106,7 +131,7 @@ internal static class NativeUIProjection
         IEnumerable<string> cardIds, Func<string, int> nativeNormal)
     {
         var grants = new Dictionary<string, int>(StringComparer.Ordinal);
-        foreach (string id in cardIds.Distinct(StringComparer.Ordinal))
+        foreach (string id in cardIds.SelectMany(LocalDecks.VisibleCollectionPrintings).Distinct(StringComparer.Ordinal))
         {
             int delta = profileNormal[id] - nativeNormal(id);
             if (delta < 0) throw new InvalidOperationException("Native collection exceeds local shop ownership");
@@ -169,10 +194,11 @@ internal static class NativeUIProjection
         if (!active || setId == 0 || LocalCardCatalog.IsUnreleasedMetaSet(setId) || !engineCardSets.Value.Contains(setId)) return null;
         return !(setId == NativeEventSet || LocalCardCatalog.IsStandardSet(setId));
     }
-    // The set the client shows for a card it has no set for (INVALID): Legacy for a Wild Basic/Classic card, so set
-    // filters, which work by set, treat it as Wild like the Classic (EXPERT1) cards that keep their own set. Null keeps it.
-    internal static int? NativeFallbackSet(bool active, string cardId) =>
-        NativeCardIsWild(active, cardId) == true ? NativeLegacySet : (int?)null;
+    // The client's Wild set filter lists the modern Legacy set. It can omit the retired Hall of Fame set even
+    // when an original like Ragnaros is legal. Map those originals and set-less Wild cards to Legacy.
+    internal static int? NativeFallbackSet(bool active, string cardId, int nativeSet = 0) =>
+        (nativeSet == 0 || nativeSet == (int)SabberStoneCore.Enums.CardSet.HOF) && NativeCardIsWild(active, cardId) == true
+            ? NativeLegacySet : (int?)null;
 
     // This bypasses unavailable native event timing; collection ownership is checked separately.
     private static readonly Lazy<HashSet<string>> testStandardIds = new Lazy<HashSet<string>>(() =>
@@ -180,23 +206,54 @@ internal static class NativeUIProjection
     internal static bool ForcesTestPlayability(bool active, string cardId) =>
         active && cardId != null && (testStandardIds.Value.Contains(cardId) || LocalDecks.IsLegalDeckbuildingCard(cardId));
 
+    // Legacy and admitted Wild expansions need no server launch event. Ownership and format rules still apply.
+    internal static bool ForcesWildPlayability(bool active, string cardId) =>
+        active && LocalDecks.IsWildCollectionCard(cardId);
+
     // A deck's hero card goes through the same event check when its deck box is opened or picked. The client ties
     // Illidan (HERO_10) to the "bt_gameplay" event, which is never active offline, so Demon Hunter decks showed
     // "This class is not yet available." The other base heroes use "always".
     internal static bool ForcesHeroPlayability(bool active, string cardId) =>
-        active && cardId != null && LocalDecks.PlayerHeroes.Contains(cardId);
+        active && cardId != null && (LocalDecks.PlayerHeroes.Contains(cardId) || MonsterHuntAchievements.IsHeroSkin(cardId) || SoloBrawlAchievements.IsHeroSkin(cardId));
 
-    internal static bool AcknowledgeAndRefreshCore(LocalProfile profile, string matchId, Action refresh, out Exception refreshError)
+    internal static bool OwnsEarnedPortrait(LocalProfile profile, string cardId) =>
+        profile != null && (LocalClassRewards.IsEarnOnlySkin(cardId) || AchievementExclusiveCosmetics.ContainsHeroSkin(cardId))
+            && profile.OwnsHeroSkin(cardId);
+
+    internal static CoreUnlock LockedCoreUnlock(string cardId, int premium, int owned)
+    {
+        return premium == 0 && owned == 0 && LocalCoreProgression.IsAvailable(cardId)
+            ? LocalCoreProgression.ById[cardId] : null;
+    }
+
+    internal static bool AcknowledgeAndRefreshRewards(LocalProfile profile, string matchId, Action<string> refresh, out Exception refreshError)
     {
         refreshError = null;
+        var receipt = profile.PendingRewardPresentation;
         bool acknowledged = profile.AcknowledgeRewardPresentation(matchId);
-        try { refresh(); }
+        try { refresh(receipt?.BonusCardId); }
         catch (Exception error) { refreshError = error; }
         return acknowledged;
     }
 
-    internal static int DeckCopyCount(IEnumerable<string> ids, string cardId) =>
-        ids.Count(id => LocalCardCatalog.CopyGroup(id) == LocalCardCatalog.CopyGroup(cardId));
+    internal static int DeckCopyCount(IEnumerable<string> ids, string cardId)
+    {
+        string group = LocalCardCatalog.DeckCopyGroup(cardId);
+        return ids.Count(id => LocalCardCatalog.DeckCopyGroup(id) == group);
+    }
+
+    internal static bool DeckCopyLimitReached(IEnumerable<string> ids, string cardId) =>
+        DeckCopyCount(ids, cardId) >= LocalCrafting.Playset(cardId);
+
+    // #184: offline the client's Core set tag reads INVALID without server timings, so its counterpart filter misses
+    // Classic reprints. Use the filtered tile count for the same premium, or -1 when that tile is absent.
+    internal static bool MergesIntoCoreReprint(string cardId, int premium, int classicOwned, Func<string, int, int> listedOwnedCount)
+    {
+        if (cardId == null || !LocalProfile.ClassicReprints.TryGetValue(cardId, out string core)) return false;
+        int coreOwned = listedOwnedCount(core, premium);
+        if (coreOwned < 0) return false;
+        return coreOwned >= LocalCrafting.Playset(core) || (coreOwned > 0 && classicOwned == 0);
+    }
 
     // Retail caps the native deck tray at 27 decks (DeckTrayDeckListContent 27 slots + 2 spare sections, picker pages
     // are dynamic). SoloStone raises the tray to NativeDeckLimit (NativeDeckLimits transpiles the native literals).
@@ -207,7 +264,7 @@ internal static class NativeUIProjection
     internal const int MaximumPersonalDecks = LocalProfile.MaximumCustomDecks;
     // Most loaners a normal tray projects (the eleven Core starters; the vendor build pins eight).
     internal const int PlayerLoanerCapacity = 11;
-    internal const int NativeDeckLimit = MaximumPersonalDecks + PlayerLoanerCapacity;
+    internal static int NativeDeckLimit => MaximumPersonalDecks + PlayerLoanerCapacity + LocalDecks.ClassicStarters.Count;
     // The native tray literals 25/26/27 (last/limit slots) and 29 (sections incl. 2 spare) shift by the same amount.
     internal static int TraySlots(int retail)
     {
@@ -217,7 +274,7 @@ internal static class NativeUIProjection
     }
     internal const long LegacyPersonalDeckId = 910000001L;
     internal const long FirstAllocatedPersonalDeckId = 910000010L;
-    private static readonly string[] DeckKeys = { "custom", "mage", "warrior", "priest", "mage-frost", "warrior-control", "priest-combo", "paladin", "paladin-control"
+    private static readonly string[] DeckKeys = new[] { "custom", "mage", "warrior", "priest", "mage-frost", "warrior-control", "priest-combo", "paladin", "paladin-control"
 #if ENGINE_SOURCE
         , LocalDecks.TestShowcaseId, LocalDecks.TestDecisionsId, LocalDecks.TestStandardBatch1Id,
         "test-standard-batch-2-warrior", "test-standard-batch-2-priest", "test-standard-batch-2-mage", "test-standard-batch-2-paladin",
@@ -252,12 +309,16 @@ internal static class NativeUIProjection
 #if STANDARD_PROOF
         , "proof-mage", "proof-warrior"
 #endif
-    };
+    }
+#if ENGINE_SOURCE
+        .Concat(LocalDecks.ClassicProofDecks.Select(deck => deck.Id)).ToArray()
+#endif
+        ;
     // Native GameUtils.GetAllCollectibleCardIds: CollectionManager.InitImpl registers a Normal and a Golden collectible
     // entry for each id. Cards outside it exist natively only once owned (from the collection packet) and only in the
     // owned version, so they never list as missing and CanUpgradeCardToGolden answers NotUpgradable.
     internal static List<string> NativeCollectiblePool(IEnumerable<string> craftable, IEnumerable<LocalCardCount> owned = null) => Supported.Concat(CosmeticHeroPool)
-        .Concat(craftable ?? Enumerable.Empty<string>()).Concat(OwnedGrantOnlyIds(owned))
+        .Concat(LocalDecks.ClassicCards.Value.Select(card => card.Id)).Concat(LocalDecks.WildCards.Value.Select(card => card.Id)).Concat((craftable ?? Enumerable.Empty<string>()).Where(id => !LocalDecks.HiddenClassicCard(id))).Concat(OwnedGrantOnlyIds(owned))
         .Distinct(StringComparer.Ordinal).OrderBy(id => id).ToList();
     private static bool AdmittedGrantOnly(string id) => LocalWelcomeGift.HistoricalCardIds.Contains(id)
         && LocalProfile.KnownLedgerCard(id) && LocalCardCatalog.InActiveMeta(SabberStoneCore.Model.Cards.FromId(id));
@@ -266,7 +327,7 @@ internal static class NativeUIProjection
     // Deck-slot collectibility: native EvaluateSlot checks it before ownership, so narrowing it turns missing cards
     // (blue ghosts) into invalid ones. Keep the historical predicate and only add owned admitted grants.
     internal static bool IsNativeCollectible(string id, LocalProfile profile) =>
-        Supported.Contains(id) || LocalDecks.TestStandardCardIds.Contains(id) || CosmeticHeroPool.Contains(id)
+        LocalDecks.IsLegalClassicCard(id) || LocalDecks.IsAdmittedWildCard(id) || Supported.Contains(id) || LocalDecks.TestStandardCardIds.Contains(id) || CosmeticHeroPool.Contains(id)
         || (AdmittedGrantOnly(id) && profile.TotalOwnedCount(id) > 0);
     internal static readonly HashSet<string> Supported = new HashSet<string>(LocalEconomy.Catalog.Select(c => c.Id)
 #if STANDARD_PROOF
@@ -413,6 +474,73 @@ internal static class NativeUIProjection
         engineEntity = candidate;
         return true;
     }
+
+    // Restoring hidden decks takes effect at the next bootstrap. Use only this session's
+    // projected starters and retain their original slots so template IDs never shift.
+    internal static int[] VisibleStarterSlots(IEnumerable<string> sessionKeys, IEnumerable<string> hidden, bool classic = false)
+    {
+        var visible = new HashSet<string>(VisibleLoanerKeys(sessionKeys, hidden), StringComparer.Ordinal);
+        var starters = classic ? LocalDecks.ClassicStarters : LocalDecks.PlayerCoreStarterDecks;
+        // Synthetic rows survive scene changes. Classic and Core must never reuse a template ID.
+        int offset = classic ? PlayerLoanerCapacity : 0;
+        return Enumerable.Range(0, starters.Count).Where(slot => visible.Contains(starters[slot].Id))
+            .Select(slot => offset + slot).ToArray();
+    }
+
+    internal const int FirstStarterTemplateId = 1790000000;
+
+    // A queued click can outlive Classic support. Reserve its IDs even when no decks are available.
+    internal static bool IsStarterTemplate(int id) => id >= FirstStarterTemplateId
+        && id < FirstStarterTemplateId + PlayerLoanerCapacity + LocalDecks.ClassicHeroes.Count;
+
+    internal static LocalDeck StarterForSlot(int slot)
+    {
+        bool classic = slot >= PlayerLoanerCapacity;
+        var starters = classic ? LocalDecks.ClassicStarters : LocalDecks.PlayerCoreStarterDecks;
+        int index = classic ? slot - PlayerLoanerCapacity : slot;
+        return index >= 0 && index < starters.Count ? starters[index] : null;
+    }
+
+    internal static bool UsePlayLoanerPicker(bool playScreen, bool supportedFormat,
+        bool setupSucceeded) => setupSucceeded && playScreen && supportedFormat;
+
+    // On the format reload, let the client resolve the loaner template or default to page zero.
+    // Leave the saved deck ID intact for normal entry and post-match selection.
+    internal static long InitialPlayDeck(long remembered, bool classicLoaners, bool playReload) =>
+        classicLoaners && playReload ? 0L : remembered;
+
+    // Loaner deckboxes carry DeckTemplateId instead of DeckID, so a remembered starter deck ID
+    // (for example after a restart or resumed results screen) resolves to its projected template ID.
+    internal static int RememberedLoanerTemplateId(long deckId, IEnumerable<KeyValuePair<int, long>> projected)
+    {
+        if (deckId == 0 || projected == null) return 0;
+        foreach (var pair in projected)
+            if (pair.Value == deckId && IsStarterTemplate(pair.Key)) return pair.Key;
+        return 0;
+    }
+
+    internal static bool ClassicInOrdinaryPlay(bool pickerReady, bool casual) =>
+        !pickerReady || casual || !LocalDecks.ClassicLoanersReady;
+
+    // A failed picker returns unclaimed starters to the tray. A permanent choice still applies
+    // to both Play and Collection until the next bootstrap removes those decks from the manager.
+    internal static List<T> FilterOrdinaryStarterDecks<T>(List<T> decks, Func<T, long> deckId,
+        LocalProfile profile, bool pickerReady, bool casual = false, bool collection = false)
+    {
+        if (!pickerReady && !ClassicPickerUnavailable && !profile.StarterGroupClaimed(false) && !profile.StarterGroupClaimed(true)) return decks;
+        return decks.Where(deck => {
+            long id = deckId(deck);
+            if (IsPersonalId(id)) return true;
+            string key = HideableLoanerKey(id);
+            if (key == null) return true;
+            if (profile.RetiredStarter(key)) return false;
+            // Casual accepts Classic decks too, but its native page only projects Standard.
+            bool classic = key.StartsWith(LocalProfile.ClassicStarterLoanerPrefix, StringComparison.Ordinal);
+            if (classic && ClassicPickerUnavailable) return false;
+            return classic && !collection ? ClassicInOrdinaryPlay(pickerReady, casual) : !pickerReady;
+        }).ToList();
+    }
+
     internal static long DeckId(string key)
     {
 #if STANDARD_PROOF
@@ -422,6 +550,9 @@ internal static class NativeUIProjection
 #if ENGINE_SOURCE
         // Test loaners reserve 900000010..900000039, DK band 900000040..900000049 and seat band
         // 900000050..900000079 and keyword band 900000130..149, card-state band 900000150..158, batch-11 band 900000170..179; personal IDs start at 910000010. Mechanic-families seats: 900000029..39 and 900000047; Azalina 20-card loaner: 900000049.
+        for (int i = 0; i < LocalDecks.ClassicStarters.Count; i++)
+            if (key == LocalDecks.ClassicStarters[i].Id) return 900000251L + i;
+        if (key == LocalDecks.ClassicProofId) return 900000250L;
         if (key == "test-standard-azalina-priest") return 900000049L;
         if (key == "test-keywords-cfa-paladin") return 900000130L;
         if (key == "test-keywords-cfa-hunter") return 900000131L;
@@ -561,7 +692,8 @@ internal static class NativeUIProjection
     }
     internal static bool IsPersonalId(long deckId) => deckId == LegacyPersonalDeckId
         || deckId >= FirstAllocatedPersonalDeckId;
-    internal static bool IsLoanerId(long deckId) => DeckKeys.Skip(1).Any(key => DeckId(key) == deckId);
+    private static IEnumerable<string> LoanerKeys => DeckKeys.Skip(1).Concat(LocalDecks.ClassicStarters.Select(deck => deck.Id));
+    internal static bool IsLoanerId(long deckId) => LoanerKeys.Any(key => DeckId(key) == deckId);
     internal static bool TryProjectDeckBoxLock(bool probeActive, bool collectionContext, long deckId,
         out bool locked)
     {
@@ -572,15 +704,16 @@ internal static class NativeUIProjection
         isLocked && TryProjectDeckBoxLock(probeActive, collectionContext, deckId, out bool locked) && locked;
     internal static bool ShowDeckBoxDeleteButton(bool probeActive, bool collectionContext, long deckId,
         bool requested) => requested && !(probeActive && collectionContext && IsLoanerId(deckId) && HideableLoanerKey(deckId) == null);
-    // Starters this save hid (LocalProfile.HiddenLoaners) never project; only Core starters can be hidden.
+    // Starters this save hid (LocalProfile.HiddenLoaners) never project; only Core and Classic starters can be hidden.
     internal static IReadOnlyList<string> VisibleLoanerKeys(IEnumerable<string> projected, IEnumerable<string> hiddenLoaners)
     {
         var hidden = new HashSet<string>(hiddenLoaners ?? Enumerable.Empty<string>(), StringComparer.Ordinal);
         return projected.Where(key => !hidden.Contains(key)).ToArray();
     }
-    // Core starter loaners can be "deleted" from the tray: that hides them for the save (LocalProfile.HideLoaner).
+    // Core and Classic starter loaners can be "deleted" from the tray: that hides them for the save (LocalProfile.HideLoaner).
     internal static string HideableLoanerKey(long deckId) =>
-        LocalDecks.PlayerCoreStarterDecks.Select(deck => deck.Id).FirstOrDefault(key => DeckId(key) == deckId);
+        LocalDecks.PlayerCoreStarterDecks.Concat(LocalDecks.ClassicStarters)
+            .Select(deck => deck.Id).FirstOrDefault(key => DeckId(key) == deckId);
     internal static bool CanMutatePersonal(long deckId, IEnumerable<long> persistedIds) => IsPersonalId(deckId)
         && persistedIds != null && persistedIds.Contains(deckId);
     // Owner 2026-10-30: test/showcase loaners (and the legacy pinned decks only a harness selector shows) are for Sandbox
@@ -789,7 +922,7 @@ internal static class NativeUIProjection
             .ToDictionary(pair => pair.Key, pair => pair.Rank);
         // The native adapter supplies its bootstrap subset for session-local create/delete/reorder.
         string[] loaners = (projectedLoanerKeys ?? ProjectedLoanerKeys(personals.Length)).ToArray();
-        if (loaners.Any(key => !DeckKeys.Skip(1).Contains(key)) || loaners.Distinct().Count() != loaners.Length)
+        if (loaners.Except(LoanerKeys).Any() || loaners.Distinct().Count() != loaners.Length)
             throw new InvalidOperationException("Invalid loaner deck order projection.");
 #if STANDARD_PROOF
         foreach (long id in ranks.Keys.ToArray()) ranks[id] += 2;
@@ -803,9 +936,13 @@ internal static class NativeUIProjection
         loanerStart += 2;
 #endif
         // Starter loaners keep their PlayerLoanerKeys slot, so hiding one never re-ranks the others mid-session.
-        bool starters = loaners.All(key => PlayerLoanerKeys.Contains(key));
-        for (int i = 0; i < loaners.Length; i++)
-            ranks.Add(DeckId(loaners[i]), loanerStart + (starters ? ((IList<string>)PlayerLoanerKeys).IndexOf(loaners[i]) : i));
+        var classic = LocalDecks.ClassicStarters.Select(deck => deck.Id).ToList();
+        var standard = loaners.Except(classic).ToArray();
+        bool starters = standard.All(key => PlayerLoanerKeys.Contains(key));
+        for (int i = 0; i < standard.Length; i++)
+            ranks.Add(DeckId(standard[i]), loanerStart + (starters ? ((IList<string>)PlayerLoanerKeys).IndexOf(standard[i]) : i));
+        foreach (string key in loaners.Intersect(classic))
+            ranks.Add(DeckId(key), loanerStart + Math.Max(standard.Length, PlayerLoanerCapacity) + classic.IndexOf(key));
         return ranks;
     }
     // Every profile/deck check that can refuse a local match. LocalLadder runs it, and builds the native match,
@@ -818,7 +955,7 @@ internal static class NativeUIProjection
         if (!personal)
         {
             if (profile.IsLoanerHidden(selected)) throw new InvalidOperationException("That starter deck is hidden. Restore starter decks in Options > SoloStone Options.");
-            if (!PlayerLoanerKeys.Contains(selected) && !AllowsTestLoaners(profile)) throw new InvalidOperationException(TestLoanerRefusal);
+            if (!PlayerLoanerKeys.Contains(selected) && !LocalDecks.ClassicStarters.Any(d => d.Id == selected) && !AllowsTestLoaners(profile)) throw new InvalidOperationException(TestLoanerRefusal);
             ValidateSelection(selected, resolved.Hero, resolved.CardIds.ToArray(), new Dictionary<string, int>());
             ValidateMatchDeckBinding(selected, null);
             return null;
@@ -845,7 +982,7 @@ internal static class NativeUIProjection
                 throw new InvalidOperationException("Personal match requires an explicit saved deck ID and snapshot.");
             // Same universe as deck saving and completeness (LocalProfile.PlayableDeck), never the narrower Custom list.
             LocalProfile.PlayableDeck(personalSnapshot.Name, personalSnapshot.Hero, personalSnapshot.CardIds,
-                personalSnapshot.Sideboards.Select(row => new LocalSideboard { Source = row.Key, Cards = row.Value.ToList() }));
+                personalSnapshot.Sideboards.Select(row => new LocalSideboard { Source = row.Key, Cards = row.Value.ToList() }), personalSnapshot.IsClassic ? LocalProfile.ClassicFormat : personalSnapshot.IsWild ? LocalProfile.WildFormat : null);
             return;
         }
         if (personalSnapshot != null || key == "custom")
@@ -916,7 +1053,7 @@ internal static class NativeUIProjection
         + ". Reopen Collection to load the durable deck.";
     internal static bool IsExactLoaner(long deckId, string hero, IEnumerable<string> ids)
     {
-        string key = DeckKeys.Skip(1).SingleOrDefault(candidate => DeckId(candidate) == deckId);
+        string key = LoanerKeys.SingleOrDefault(candidate => DeckId(candidate) == deckId);
         if (key == null || ids == null) return false;
         var loaner = LocalDecks.Get(key);
         return hero == loaner.Hero && ids.OrderBy(id => id, StringComparer.Ordinal)
@@ -955,10 +1092,12 @@ internal static class NativeUIProjection
         return !pendingReveal && FairPackRules.IsKnown(type) && type != FairPackRules.Legacy;
     }
     internal static LocalCardCount[] PackGrantDeltas(LocalProfile profile, IReadOnlyDictionary<string, int> grants, Func<string, int, int> nativeCount) =>
-        grants.Select(pair => { var card = LocalPackCard.FromKey(pair.Key);
-            return new LocalCardCount { Id = card.Id, Premium = card.Premium,
+        grants.Keys.Select(LocalPackCard.FromKey)
+            .SelectMany(card => LocalDecks.VisibleCollectionPrintings(card.Id).Select(id => (Id: id, card.Premium)))
+            .Distinct()
+            .Select(card => new LocalCardCount { Id = card.Id, Premium = card.Premium,
                 Count = Math.Max(0, Math.Max(profile.StoredOwnedCount(card.Id, card.Premium), profile.OwnedCount(card.Id, card.Premium))
-                    - nativeCount(card.Id, card.Premium)) }; })
+                    - nativeCount(card.Id, card.Premium)) })
             .Where(card => card.Count > 0).ToArray();
     // A dequeued native page must belong to the batch, including exact version quantities.
     internal static bool ReceiptContainsPage(string[] savedIds, string[] actorIds) =>
@@ -1073,20 +1212,20 @@ internal static class NativeUIProjection
     // Start-time check of a personal deck: ownership here is the native total across versions
     // (per-version ownership is LocalProfile.IsDeckComplete's job, run before this).
     internal static void ValidateCustomStart(LocalProfile profile, long nativeId, LocalCustomDeck saved, LocalDeck resolved) =>
-        ValidateCustomSelection(nativeId, saved.Hero, saved.Cards.ToArray(), resolved.Hero, resolved.CardIds.ToArray(), TotalOwned(profile));
+        ValidateCustomSelection(nativeId, saved.Hero, saved.Cards.ToArray(), resolved.Hero, resolved.CardIds.ToArray(), TotalOwned(profile), saved.Format);
     internal static void ValidateCustomSelection(long nativeId, string savedHero, string[] savedIds,
-        string nativeHero, string[] nativeIds, Dictionary<string, int> owned)
+        string nativeHero, string[] nativeIds, Dictionary<string, int> owned, string format = null)
     {
         if (!ValidateDraftProjection(nativeId, "Native deck", savedHero, savedIds,
-            "Native deck", nativeHero, nativeIds, owned))
+            "Native deck", nativeHero, nativeIds, owned, format))
             throw new InvalidOperationException("The saved deck is incomplete. Acquire missing cards before playing.");
     }
     internal static bool ValidateDraftProjection(long nativeId, string savedName, string savedHero, string[] savedIds,
-        string nativeName, string nativeHero, string[] nativeIds, IReadOnlyDictionary<string, int> owned)
+        string nativeName, string nativeHero, string[] nativeIds, IReadOnlyDictionary<string, int> owned, string format = null)
     {
         if (!IsPersonalId(nativeId)) throw new InvalidOperationException("Native deck ID is not personal.");
-        LocalProfile.LedgerDeck(savedName, savedHero, savedIds, null, false);
-        LocalProfile.LedgerDeck(nativeName, nativeHero, nativeIds, null, false);
+        LocalProfile.LedgerDeck(savedName, savedHero, savedIds, null, false, format);
+        LocalProfile.LedgerDeck(nativeName, nativeHero, nativeIds, null, false, format);
         if (savedName != nativeName || savedHero != nativeHero || !savedIds.OrderBy(id => id, StringComparer.Ordinal)
             .SequenceEqual(nativeIds.OrderBy(id => id, StringComparer.Ordinal)))
             throw new InvalidOperationException("Native draft differs from its persisted snapshot.");
@@ -1108,12 +1247,16 @@ internal static class NativeUIProjection
         "NetCacheFeatures", "NetCacheHeroLevels", "NetCacheBoosters", "NetCacheProfileProgress", "NetCachePlayerRecords",
         "NetCacheMedalInfo", "NetCacheCardBacks", "NetCacheCoins", "NetCacheFavoriteHeroes", "NetCachePets"
     }.Contains(name);
-    internal static bool AllowedPreference(string name) => name == "COLLECTION_MANAGER" || name == "PLAYER_FLAGS" || name == "GAME_MODE_SCENE";
+    internal static bool AllowedPreference(string name) => name == "COLLECTION_MANAGER" || name == "PLAYER_FLAGS" || name == "GAME_MODE_SCENE"
+        || name == "RETURNING_PLAYER_EXPERIENCE";
     // The Modes screen remembers the entry last selected and the modes already seen (its "new" banners).
     internal static bool AllowedPreferenceSave(string key, string subkey, long[] values) => key == "COLLECTION_MANAGER"
         || key == "GAME_MODE_SCENE" && (subkey == "GAME_MODE_SCENE_LAST_SELECTED_GAME_MODE" || subkey == "GAME_MODE_SCENE_SEEN_GAME_MODES")
         || key == "PLAYER_FLAGS" && subkey == "PLAYER_FLAGS_HAS_SEEN_MASS_PACK_OPENING_TOOLTIP"
             && values != null && values.Length == 1 && values[0] == 1
+        || key == "RETURNING_PLAYER_EXPERIENCE" && values?.Length == 1
+            && (subkey == "HAS_SEEN_LOANER_DECKS_ON_FIRST_LOGIN_TRIAL_START" && values[0] == 1
+                || subkey == "LAST_LOANER_DECK_SELECTED_TEMPLATE_ID" && values[0] >= 0)
         || key == "PLAYER_FLAGS" && AllowedArenaPreference(subkey, values);
     internal static bool AllowedArenaPreference(string subkey, long[] values) => values != null && values.Length == 1
         && (subkey == "PLAYER_FLAGS_LAST_SEEN_ARENA_SEASON" && values[0] == 1
@@ -1140,9 +1283,39 @@ internal static class NativeUIProjection
         }
         return null;
     }
-    // SoloStone plays Standard ranked and Standard Casual (#37): every other picker mode stays visible but disabled.
-    internal static bool IsDisabledFormatMode(string mode) => mode != null && mode != "STANDARD" && mode != "CASUAL";
-    // The native picker's Standard/Casual choice (NativeFormatLock.StandardMode keeps it; boot restores the save's
+    // A broken tray must not invalidate decks already loaded into CollectionManager.
+    internal static bool ClassicPickerUnavailable;
+    internal static void DisableClassicPicker(bool wasClassic, bool refreshTray, Action restore, Action reloadGroup)
+    {
+        if (ClassicPickerUnavailable) return;
+        ClassicPickerUnavailable = true;
+        if (wasClassic) restore();
+        // Casual and fallback trays may already contain Classic starters.
+        if (wasClassic || refreshTray) reloadGroup();
+    }
+
+    // Classic requires the installed Classic catalog; Wild requires admitted Wild cards.
+    internal static bool IsDisabledFormatMode(string mode) => mode != null && mode != "STANDARD" && mode != "CASUAL"
+        && (mode != "CLASSIC" || ClassicPickerUnavailable || LocalDecks.ClassicStarters.Count == 0)
+        && (mode != "WILD" || !LocalDecks.WildEnabled);
+    // The tray has already switched. Even if the preference cannot be saved, its buttons must
+    // follow the live format, which may differ from the remembered choice on a fallback client.
+    internal static void RememberPlayMode(LocalProfile profile, bool casual, string format, bool wasClassic,
+        Action reloadGroup, bool wasCasual = false)
+    {
+        try { profile.SetPreferredPlayMode(casual, format); }
+        finally
+        {
+            // Once both pages have retired, the native tray can switch formats in place.
+            bool classicPage = LocalDecks.ClassicLoanersReady && !ClassicPickerUnavailable && !profile.StarterGroupClaimed(true);
+            // Casual also exposes Classic starters on ordinary pages built at scene load.
+            if ((wasClassic != (format == LocalProfile.ClassicFormat) && (!profile.StarterGroupClaimed(false) || classicPage))
+                || (wasCasual != casual && classicPage))
+                reloadGroup();
+        }
+    }
+
+    // The native picker's ranked/Casual choice (NativeFormatLock.StandardMode keeps it; boot restores the save's
     // LocalProfile.PrefersCasual). IN_RANKED_PLAY_MODE reads its inverse, so the client renders Casual natively.
     internal static bool CasualPlayMode;
     // True between the picker switch's prefix and postfix (NativeFormatLock.StandardMode/StandardModeDone).
@@ -1168,6 +1341,9 @@ internal static class NativeUIProjection
         return (property, source.R * DisabledFormatBrightness, source.G * DisabledFormatBrightness,
             source.B * DisabledFormatBrightness, source.A);
     }
+    // CardInfoPane lacks Classic theme assets in this client; use the Standard pane theme
+    // (FormatType.FT_CLASSIC = 3 -> FormatType.FT_STANDARD = 2) while leaving other formats unchanged.
+    internal static int CardInfoPaneTheme(int formatType) => formatType == 3 ? 2 : formatType;
     internal static int DeathKnightTipBit(string subkeyName)
     {
         switch (subkeyName)
@@ -1179,7 +1355,7 @@ internal static class NativeUIProjection
             default: return -1;
         }
     }
-    internal static bool TryGetOnboardingOption(bool isolated, string option, out bool value)
+    internal static bool TryGetOnboardingOption(bool isolated, bool seenRemoveCardTip, string option, out bool value)
     {
         value = false;
         if (!isolated) return false;
@@ -1196,6 +1372,12 @@ internal static class NativeUIProjection
             case "HAS_SEEN_THE_COIN":
             case "HAS_SEEN_STEALTH_TAUNTER":
                 value = true;
+                return true;
+            // #272: "Drag a card away to remove it from the deck" (DeckTrayCardListContent.ShowDeckEditingTipsIfNeeded)
+            // repeats until the client's own flag persists; offline that flag (ServerOptionFlag 68) never survives a
+            // restart, so the save carries it instead (LocalProfile.SeenRemoveCardTip).
+            case "HAS_REMOVED_CARD_FROM_DECK":
+                value = seenRemoveCardTip;
                 return true;
             case "IN_RANKED_PLAY_MODE":
                 value = !CasualPlayMode;

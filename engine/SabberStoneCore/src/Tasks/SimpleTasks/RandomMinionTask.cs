@@ -15,6 +15,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using SabberStoneCore.Enums;
+using SabberStoneCore.Identity;
 using SabberStoneCore.Model;
 using SabberStoneCore.Model.Entities;
 
@@ -63,7 +64,7 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 		{
 			// The match's pool (policy GameConfig.PoolFormat, never FormatType). A summon cannot roll its own source
 			// (the modern code's rule); legacy replays keep the frozen lists and their behaviour.
-			var pool = Cards.RandomPool(game, PoolDestination.Summon, source);
+			var pool = Cards.RandomPool(game, PoolDestination.Summon, source, controller);
 			// A local: the task instance is shared, so it must not carry per-call state.
 			int value = Value;
 			IReadOnlyList<Card> cardsList = null;
@@ -109,11 +110,14 @@ namespace SabberStoneCore.Tasks.SimpleTasks
 			var randomMinions = new List<IPlayable>(Amount);
 			if (Amount > 1)
 			{
-				var list = new List<Card>(cardsList);
+				var list = !pool.Legacy && MaxInDeckFlag
+					? CardIdentity.Distinct(cardsList.ToArray()).ToList()
+					: new List<Card>(cardsList);
 				while (randomMinions.Count < Amount && (pool.Legacy ? cardsList.Count : list.Count) > 0)
 				{
 					Card card = list.Choose(game.Random);
-					list.Remove(card);
+					if (!pool.Legacy && MaxInDeckFlag) list.RemoveAll(p => p.IsSameCardAs(card));
+					else list.Remove(card);
 
 					// check for deck rules
 					if (MaxInDeckFlag && controller.DeckCards.Count(p => p.IsSameCardAs(card)) >= card.MaxAllowedInDeck)

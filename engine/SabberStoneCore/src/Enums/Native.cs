@@ -204,6 +204,7 @@ namespace SabberStoneCore.Enums
 		BATTLEGROUNDS = 1453,
 		LEGACY = 1635,
 		CORE_MODERN = 1637,
+		VANILLA = 1646,
 		THE_LOST_CITY = 1952,
 		TIME_TRAVEL = 1957
 	}
@@ -324,7 +325,8 @@ namespace SabberStoneCore.Enums
 	{
 		FT_UNKNOWN = 0,
 		FT_WILD = 1,
-		FT_STANDARD = 2
+		FT_STANDARD = 2,
+		FT_CLASSIC = 3
 	}
 #pragma warning restore CS1591 // Missing XML comment for publicly visible type or member
 
@@ -876,6 +878,7 @@ namespace SabberStoneCore.Enums
 		BACON_ODD_PLAYER_OUT = 1415,
 		BACON_IS_KEL_THUZAD = 1423,
 		BACON_HIGHLIGHT_ATTACKING_MINION_DURING_COMBAT = 1424,
+		SPELLBURST = 1427,
 		RULEBOOK = 1430,
 		FX_DATANUM_1 = 1436,
 		BACON_ACTION_CARD = 1437,
@@ -898,7 +901,14 @@ namespace SabberStoneCore.Enums
 		SPELL_SCHOOL = 1635,
 		TRADEABLE = 1720,
 		DECK_ACTION_COST = 1743,
+        TAG_SCRIPT_DATA_NUM_3 = 2889,
+        TAG_SCRIPT_DATA_NUM_4 = 2919,
         TAG_SCRIPT_DATA_NUM_6 = 2921,
+        CTHUN_TAUNT_BUFF = 3034,
+        CTHUN_HEALTH_BUFF = 3053,
+        CTHUN_ATTACK_BUFF = 3054,
+        FX_DATANUM_2 = 3077,
+        FX_DATANUM_3 = 3109,
         IS_NIGHTMARE_BONUS = 3567,
         HAS_DARK_GIFT = 3880,
         DARK_GIFT_ENTITY = 4865,
@@ -1080,6 +1090,7 @@ namespace SabberStoneCore.Enums
 		REQ_TARGET_WITH_RACE = 10,
 		REQ_TARGET_TO_PLAY = 11,
 		REQ_NUM_MINION_SLOTS = 12,
+		REQ_MINIMUM_CORPSES = 133,
 		REQ_WEAPON_EQUIPPED = 13,
 		REQ_ENOUGH_MANA = 14,
 		REQ_YOUR_TURN = 15,
